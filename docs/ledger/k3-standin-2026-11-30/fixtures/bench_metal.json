@@ -1,0 +1,213 @@
+{
+  "seeml_version": "1.2.4",
+  "schema": 4,
+  "host": "Darwin arm64",
+  "backend": "metal",
+  "host_key": "arm64;Apple M5;cores=10;l1d=65536;l2=6291456;simd=4",
+  "host_arch": {"isa": "arm64", "cpu_model": "Apple M5", "physical_cores": 10, "l1d_bytes": 65536, "l2_bytes": 6291456, "simd_width_f32": 4},
+  "kernel_policy": {"source": "default", "gemm_tile_k": 64, "gemm_tile_n": 256},
+  "walked_gemm_tiles": {"k": 64, "n": 128},
+  "analytic_gemm_tiles": {"k": 64, "n": 128},
+  "config": {"steps_lo": 20, "steps_hi": 80, "repeats": 3, "threads": "10", "peak_gflops": 0.0},
+  "fixtures": {
+    "mlp_64x512x3": {
+      "kind": "feature", "batch_rows": 32, "seq": 1,
+      "plan_bytes": 2572288, "arena_bytes": 3112128, "persistent_bytes": 301440, "rodata_bytes": 2242576,
+      "train_instructions": 51, "gemm_flops_per_step": 74258432, "attention_flops_per_step": 0, "trainable_params": 25120,
+      "compile_ms": 2.74, "load_ms": 4.770,
+      "threads": {
+        "10": {"step_ms": 0.862, "lifecycle_ms": 0.48, "rows_per_s": 37109, "gemm_gflops": 86.1, "fwd_ms": 0.412, "bwd_ms": 0.457, "opt_ms": 0.258,
+              "samples_per_s": 37109, "it_per_s": 1159.664, "step_ms_min": 0.859, "step_ms_max": 0.966, "energy_j_per_step": 0.00212, "energy_j_per_token": 0.0000664,
+              "runtime": {
+                "recipe_hash": "299e7bb541d9274b",
+                "device_bytes": 5684416,
+                "flops_per_step": 74258432,
+                "backend": "metal",
+                "threads": 10,
+                "steps": 80,
+                "measured_step_ms": 0.86414743750000012,
+                "achieved_gflops": 85.932595269658478,
+                "peak_rss_bytes": 35684352,
+                "rss_over_planned": 6.2775757439286641,
+                "train_loss_first": 88.311141967773438,
+                "train_loss_last": 90.44683837890625,
+                "label_entropy": 0.69313955114601133,
+                "energy_meter": "IOReport GPU Energy",
+                "energy_joules": 0.17176706800000002,
+                "energy_per_token": 6.7096510937500014e-05,
+                "verdict": "measured"
+              }}
+      },
+      "merge_ms": 1.454, "checkpoint_save_ms": 10.338,
+      "train_loss_first": 4812.412598, "train_loss_last": 90.446838, "trained_tokens": 9728,
+      "peak_rss_bytes": 36143104, "rss_over_planned": 6.358,
+      "energy": {"attribution": "whole-SoC", "scope": ["GPU Energy"]}
+    },
+    "mlp_128x1024x2": {
+      "kind": "feature", "batch_rows": 32, "seq": 1,
+      "plan_bytes": 5177344, "arena_bytes": 5953728, "persistent_bytes": 405888, "rodata_bytes": 4743184,
+      "train_instructions": 38, "gemm_flops_per_step": 149559296, "attention_flops_per_step": 0, "trainable_params": 33824,
+      "compile_ms": 2.74, "load_ms": 2.982,
+      "threads": {
+        "10": {"step_ms": 0.845, "lifecycle_ms": 0.75, "rows_per_s": 37892, "gemm_gflops": 177.1, "fwd_ms": 0.322, "bwd_ms": 0.347, "opt_ms": 0.199,
+              "samples_per_s": 37892, "it_per_s": 1184.118, "step_ms_min": 0.745, "step_ms_max": 0.856, "energy_j_per_step": 0.00313, "energy_j_per_token": 0.0000978,
+              "runtime": {
+                "recipe_hash": "299e7bb541d9274b",
+                "device_bytes": 11131072,
+                "flops_per_step": 149559296,
+                "backend": "metal",
+                "threads": 10,
+                "steps": 80,
+                "measured_step_ms": 0.86273958750000013,
+                "achieved_gflops": 173.3539276126007,
+                "peak_rss_bytes": 55115776,
+                "rss_over_planned": 4.9515245252209308,
+                "train_loss_first": 42.504638671875,
+                "train_loss_last": 32.893566131591797,
+                "label_entropy": 0.69295643356821723,
+                "energy_meter": "IOReport GPU Energy",
+                "energy_joules": 0.25211085100000002,
+                "energy_per_token": 9.848080117187501e-05,
+                "verdict": "measured"
+              }}
+      },
+      "merge_ms": 1.830, "checkpoint_save_ms": 8.198,
+      "train_loss_first": 593.789429, "train_loss_last": 32.893566, "trained_tokens": 9728,
+      "peak_rss_bytes": 55869440, "rss_over_planned": 5.019,
+      "energy": {"attribution": "whole-SoC", "scope": ["GPU Energy"]}
+    },
+    "dec_v256_d128_s32": {
+      "kind": "decoder", "batch_rows": 128, "seq": 32,
+      "plan_bytes": 5554176, "arena_bytes": 13216384, "persistent_bytes": 1167360, "rodata_bytes": 4329984,
+      "train_instructions": 380, "gemm_flops_per_step": 614989824, "attention_flops_per_step": 25165824, "trainable_params": 97280,
+      "compile_ms": 6.12, "load_ms": 4.001,
+      "threads": {
+        "10": {"step_ms": 3.032, "lifecycle_ms": 0.46, "rows_per_s": 42215, "gemm_gflops": 202.8, "fwd_ms": 1.089, "bwd_ms": 1.675, "opt_ms": 0.288,
+              "tokens_per_s": 42215, "it_per_s": 329.803, "step_ms_min": 2.987, "step_ms_max": 3.041, "energy_j_per_step": 0.01465, "energy_j_per_token": 0.0001145,
+              "runtime": {
+                "recipe_hash": "a4e0bac8adf5c808",
+                "device_bytes": 18770560,
+                "flops_per_step": 640155648,
+                "backend": "metal",
+                "threads": 10,
+                "steps": 80,
+                "measured_step_ms": 3.0372869874999995,
+                "achieved_gflops": 210.76561109785484,
+                "peak_rss_bytes": 68337664,
+                "rss_over_planned": 3.6406832827576801,
+                "train_loss_first": 0.69360435009002686,
+                "train_loss_last": 0.68319511413574219,
+                "label_entropy": 0.69312545450958374,
+                "energy_meter": "IOReport GPU Energy",
+                "energy_joules": 1.1731738520000001,
+                "energy_per_token": 0.00011456775898437501,
+                "verdict": "measured"
+              }}
+      },
+      "merge_ms": 2.046, "checkpoint_save_ms": 8.532,
+      "train_loss_first": 15.486271, "train_loss_last": 0.683195, "trained_tokens": 38912,
+      "peak_rss_bytes": 68468736, "rss_over_planned": 3.648,
+      "energy": {"attribution": "whole-SoC", "scope": ["GPU Energy"]}
+    },
+    "dec_v256_d128_s128": {
+      "kind": "decoder", "batch_rows": 128, "seq": 128,
+      "plan_bytes": 5554176, "arena_bytes": 14795392, "persistent_bytes": 1167360, "rodata_bytes": 4329984,
+      "train_instructions": 380, "gemm_flops_per_step": 614989824, "attention_flops_per_step": 100663296, "trainable_params": 97280,
+      "compile_ms": 5.74, "load_ms": 3.825,
+      "threads": {
+        "10": {"step_ms": 3.356, "lifecycle_ms": 0.44, "rows_per_s": 38144, "gemm_gflops": 183.3, "fwd_ms": 1.193, "bwd_ms": 1.876, "opt_ms": 0.293,
+              "tokens_per_s": 38144, "it_per_s": 297.998, "step_ms_min": 3.341, "step_ms_max": 3.357, "energy_j_per_step": 0.01868, "energy_j_per_token": 0.0001460,
+              "runtime": {
+                "recipe_hash": "a4e0bac8adf5c808",
+                "device_bytes": 20349568,
+                "flops_per_step": 715653120,
+                "backend": "metal",
+                "threads": 10,
+                "steps": 80,
+                "measured_step_ms": 3.3606786624999989,
+                "achieved_gflops": 212.94898794865077,
+                "peak_rss_bytes": 83558400,
+                "rss_over_planned": 4.1061510494964804,
+                "train_loss_first": 0.71098685264587402,
+                "train_loss_last": 0.69698303937911987,
+                "label_entropy": 0.69305702582539797,
+                "energy_meter": "IOReport GPU Energy",
+                "energy_joules": 1.496078955,
+                "energy_per_token": 0.00014610146044921875,
+                "verdict": "measured"
+              }}
+      },
+      "merge_ms": 2.140, "checkpoint_save_ms": 9.611,
+      "train_loss_first": 15.338799, "train_loss_last": 0.696983, "trained_tokens": 38912,
+      "peak_rss_bytes": 83558400, "rss_over_planned": 4.106,
+      "energy": {"attribution": "whole-SoC", "scope": ["GPU Energy"]}
+    },
+    "dec_v512_d192_s32": {
+      "kind": "decoder", "batch_rows": 128, "seq": 32,
+      "plan_bytes": 11665408, "arena_bytes": 22991424, "persistent_bytes": 1763328, "rodata_bytes": 9837312,
+      "train_instructions": 380, "gemm_flops_per_step": 1341652992, "attention_flops_per_step": 37748736, "trainable_params": 146944,
+      "compile_ms": 8.39, "load_ms": 5.379,
+      "threads": {
+        "10": {"step_ms": 3.623, "lifecycle_ms": 0.27, "rows_per_s": 35330, "gemm_gflops": 370.3, "fwd_ms": 1.282, "bwd_ms": 2.034, "opt_ms": 0.310,
+              "tokens_per_s": 35330, "it_per_s": 276.013, "step_ms_min": 3.617, "step_ms_max": 3.628, "energy_j_per_step": 0.02011, "energy_j_per_token": 0.0001571,
+              "runtime": {
+                "recipe_hash": "a4e0bac8adf5c808",
+                "device_bytes": 34656832,
+                "flops_per_step": 1379401728,
+                "backend": "metal",
+                "threads": 10,
+                "steps": 80,
+                "measured_step_ms": 3.6257948499999997,
+                "achieved_gflops": 380.44119567327425,
+                "peak_rss_bytes": 119734272,
+                "rss_over_planned": 3.4548533460877211,
+                "train_loss_first": 0.69532573223114014,
+                "train_loss_last": 0.6843450665473938,
+                "label_entropy": 0.6930970820193848,
+                "energy_meter": "IOReport GPU Energy",
+                "energy_joules": 1.6075789970000001,
+                "energy_per_token": 0.00015699013642578126,
+                "verdict": "measured"
+              }}
+      },
+      "merge_ms": 3.175, "checkpoint_save_ms": 9.613,
+      "train_loss_first": 22.180729, "train_loss_last": 0.684345, "trained_tokens": 38912,
+      "peak_rss_bytes": 119734272, "rss_over_planned": 3.455,
+      "energy": {"attribution": "whole-SoC", "scope": ["GPU Energy"]}
+    },
+    "tok_v64_d64_s16": {
+      "kind": "token", "batch_rows": 128, "seq": 16,
+      "plan_bytes": 475136, "arena_bytes": 1512512, "persistent_bytes": 153600, "rodata_bytes": 295680,
+      "train_instructions": 102, "gemm_flops_per_step": 41943040, "attention_flops_per_step": 1572864, "trainable_params": 12800,
+      "compile_ms": 1.68, "load_ms": 1.905,
+      "threads": {
+        "10": {"step_ms": 0.977, "lifecycle_ms": 0.77, "rows_per_s": 131010, "gemm_gflops": 42.9, "fwd_ms": 0.386, "bwd_ms": 0.411, "opt_ms": 0.224,
+              "tokens_per_s": 131010, "it_per_s": 1023.517, "step_ms_min": 0.844, "step_ms_max": 0.990, "energy_j_per_step": 0.00209, "energy_j_per_token": 0.0000163,
+              "runtime": {
+                "recipe_hash": "a4e0bac8adf5c808",
+                "device_bytes": 1987648,
+                "flops_per_step": 43515904,
+                "backend": "metal",
+                "threads": 10,
+                "steps": 80,
+                "measured_step_ms": 0.98610778750000017,
+                "achieved_gflops": 44.128952789554958,
+                "peak_rss_bytes": 119930880,
+                "rss_over_planned": 60.338088031683675,
+                "train_loss_first": 0.30803841352462769,
+                "train_loss_last": 0.12893013656139374,
+                "label_entropy": 4.1576541810199759,
+                "energy_meter": "IOReport GPU Energy",
+                "energy_joules": 0.165147401,
+                "energy_per_token": 1.6127675878906251e-05,
+                "verdict": "measured"
+              }}
+      },
+      "merge_ms": 0.835, "checkpoint_save_ms": 8.227,
+      "train_loss_first": 10.197804, "train_loss_last": 0.128930, "trained_tokens": 38912,
+      "peak_rss_bytes": 119930880, "rss_over_planned": 60.338,
+      "energy": {"attribution": "whole-SoC", "scope": ["GPU Energy"]}
+    }
+  },
+  "calibration": {"kernel": "sgemm_ikj_128_f32_v1", "calib_rows_per_s": 857844.8, "pre_rows_per_s": 858889.2, "post_rows_per_s": 857598.2, "samples": 10, "spread": 0.0123}
+}

@@ -1,0 +1,129 @@
+{
+ "model_dir": "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/k3s_hf",
+ "rank": 16,
+ "rows": [
+  {
+   "kind": "seeml",
+   "args": [
+    "--package",
+    "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/pkg_s44",
+    "--model",
+    "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/k3s.smf",
+    "--data",
+    "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/k3s.sds",
+    "--backend",
+    "metal",
+    "--threads",
+    "10"
+   ]
+  },
+  {
+   "kind": "seeml",
+   "args": [
+    "--package",
+    "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/pkg_s44",
+    "--model",
+    "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/k3s.smf",
+    "--data",
+    "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/k3s.sds",
+    "--backend",
+    "cpu",
+    "--lo",
+    "15",
+    "--hi",
+    "45",
+    "--repeats",
+    "1",
+    "--quality-steps",
+    "300",
+    "--threads",
+    "10"
+   ]
+  },
+  {
+   "kind": "torch",
+   "args": [
+    "--model-dir",
+    "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/k3s_hf",
+    "--corpus",
+    "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/corpus.txt",
+    "--seq-len",
+    "256",
+    "--batch",
+    "2",
+    "--rank",
+    "16",
+    "--alpha",
+    "32",
+    "--lr",
+    "1e-4",
+    "--steps",
+    "300",
+    "--device",
+    "cpu",
+    "--compile",
+    "1",
+    "--dtype",
+    "f32",
+    "--lora-seed",
+    "44",
+    "--threads",
+    "10"
+   ]
+  },
+  {
+   "kind": "torch",
+   "args": [
+    "--model-dir",
+    "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/k3s_hf",
+    "--corpus",
+    "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/corpus.txt",
+    "--seq-len",
+    "256",
+    "--batch",
+    "2",
+    "--rank",
+    "16",
+    "--alpha",
+    "32",
+    "--lr",
+    "1e-4",
+    "--steps",
+    "300",
+    "--device",
+    "mps",
+    "--compile",
+    "1",
+    "--dtype",
+    "f32",
+    "--lora-seed",
+    "44"
+   ]
+  },
+  {
+   "kind": "mlx",
+   "args": [
+    "--model-dir",
+    "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/k3s_hf",
+    "--corpus",
+    "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/corpus.txt",
+    "--seq-len",
+    "256",
+    "--batch",
+    "2",
+    "--rank",
+    "16",
+    "--alpha",
+    "32",
+    "--lr",
+    "1e-4",
+    "--steps",
+    "300",
+    "--dtype",
+    "f32",
+    "--seed",
+    "44"
+   ]
+  }
+ ]
+}

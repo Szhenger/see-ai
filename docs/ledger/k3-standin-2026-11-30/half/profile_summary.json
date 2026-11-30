@@ -1,0 +1,32 @@
+{
+ "cpu": {
+  "ms_per_execution": 493.192,
+  "sum_rows_ms_per_execution": 123.29805,
+  "gemm_flops": 91232403456,
+  "families_pct": {
+   "frozen-weight GEMM": 71.6,
+   "LoRA GEMM (rank 16)": 11.8,
+   "attention": 11.4,
+   "elementwise, embedding, other": 2.8,
+   "optimizer": 1.0,
+   "norm": 0.6,
+   "RoPE": 0.5,
+   "loss": 0.4
+  }
+ },
+ "metal": {
+  "ms_per_execution": 209.8538,
+  "sum_rows_ms_per_execution": 52.46345,
+  "gemm_flops": 91232403456,
+  "families_pct": {
+   "LoRA GEMM (rank 16)": 42.0,
+   "frozen-weight GEMM": 24.7,
+   "optimizer": 10.7,
+   "elementwise, embedding, other": 8.9,
+   "attention": 6.3,
+   "RoPE": 3.5,
+   "norm": 3.3,
+   "loss": 0.7
+  }
+ }
+}

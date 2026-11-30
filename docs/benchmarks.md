@@ -1814,6 +1814,90 @@ this corpus, not a pre-fix build — **12,343** do.
 Main `c7f1e50` (the stopgap) refuses `on` for this model by name and
 decides `off` under `auto` (`instruct/screen_main_c7f1e50.txt`).
 
+### A cross-stack matrix on a Kimi-K3-shaped stand-in, with a pretrained control (2026-11-30)
+
+**What this is not.** It is not a Kimi-K3 row. `moonshotai/Kimi-K3` is
+1.56 TB of weights (2.78 trillion stored tensor elements) and a 93-layer
+mixture-of-experts decoder with latent and linear attention, 4-bit packed
+weights and a vision tower: it fits neither this host (16 GB) nor the
+importer (Llama-class decoders). The rows below are a seeded, random-init
+Llama through `frontier_run.py synth` that keeps what the importer can
+express of K3's text configuration — head width 128, a 4.71× feed-forward
+ratio, RMSNorm ε 1e-5 — at 8 layers, hidden 512, vocabulary 8,192: 42.3 M
+parameters. Every row is LoRA on a frozen base (r16, α 32, 57 adapters,
+1,787,904 parameters in every stack), AdamW 1e-4 constant, 300 steps of
+512 tokens, the docs corpus (763 records of 257 ids, 76 held out).
+
+**The host's state.** Apple M5, **on battery with Low Power Mode on**
+for every number (96 % → 59 % over the session), main at `ef20a0c`,
+torch 2.14.0, mlx 0.32.2 / mlx-lm 0.31.3. Read ratios between rows, not
+absolutes; nothing here compares with an AC section.
+
+**The stand-in, f32, three adapter seeds** (`frontier_run.py matrix`, one
+directory per seed — the tool caches `row_NN.json` beside `--out`, and a
+second plan in the same directory silently reuses the first plan's rows;
+`check` passes on all three):
+
+| row | validation 0 → 300 | tokens/s (range) | step (ms) | peak RSS | device memory |
+|---|---:|---:|---:|---:|---:|
+| SeeAI `metal` | 9.1182 → 6.8751 | 6,463 (6,137–6,794) | 79.4 | 0.71 GB | arena, shared |
+| SeeAI `cpu` (exact) | 9.1182 → 6.8751 | 1,037 (1,019–1,073) | 493.9 | 0.70 GB | — |
+| torch.compile CPU f32 | 9.1182 → 6.8648 | 2,854 (2,850–2,857) | 179.4 | 1.09 GB | — |
+| torch.compile MPS f32 | 9.1182 → 6.8648 | 6,509 (6,437–6,576) | 78.7 | 0.81 GB | 1.26 GB |
+| MLX-LM true-f32 | 9.1182 → 6.8662 | 6,163 (5,729–6,503) | 83.3 | 0.70 GB | 0.90 GB |
+
+**The 0.010 nats between SeeAI and torch in that table is batch order.**
+The matrix varies the adapter seed and holds each stack's shuffle seed
+fixed, and the stacks shuffle differently; the adapter-seed spread
+(0.004) made the gap look systematic. Over five batch orders each at one
+adapter seed (`order/batch_order_stats.json`): SeeAI `metal` 6.8671 ±
+0.0047, torch.compile MPS 6.8667 ± 0.0061 — a difference of +0.0004 nats,
+95 % interval −0.008 to +0.009 — and MLX-LM 6.8633 ± 0.0068 (one seed for
+everything it randomizes, and a uniform adapter init). The adapter inits
+of SeeAI and the torch row have the same spread (σ 0.043–0.045 against
+0.044). A cross-stack loss gap of this size needs the shuffle seed varied
+before it is called real.
+
+**The control, a pretrained model** (SmolLM-135M, f32 base, r8, three
+batch orders per GPU row; `smollm/control_results.json`): every stack
+starts at 4.7074; at step 300 SeeAI `metal` 3.9750 (3.9639–3.9917),
+torch.compile MPS 3.9728 (3.9632–3.9807), MLX-LM true-f32 3.9917
+(3.9862–3.9946). SeeAI `metal` 2,179 tok/s (one timing run),
+torch.compile MPS 1,903–1,946, MLX-LM 2,132–2,146, torch.compile CPU 832,
+SeeAI `cpu` 256 (one 10 → 30-step slope).
+
+**Half precision, and a result that needs a clean rerun.** bf16 rows
+through the harness: on the stand-in MLX-LM all-bf16 13,471 tok/s and
+torch.compile MPS (bf16 base) 9,915; on SmolLM-135M 4,415 and 2,793. The
+SeeAI rows are `seeml-plan-probe --time` on an **uncertified** relaxed
+plan (`--relaxed-for-measurement`; the executor alone, no feeder, no
+evaluation, no loss claim): relaxed against exact is 76.3 against 79.1 ms
+on the stand-in (ranges 71–86 and 75–91) and **236 against 228 ms on
+SmolLM-135M** (220–287 and 225–237; 419 relaxed GEMMs executed per step,
+the device reporting tensor ops) — no measurable gain on either shape,
+about 0.49× of MLX-LM all-bf16 on SmolLM-135M. The 10-15 and 10-24
+sections record 1.41–1.55× for the relaxed package; this is an f32-base
+plan through the probe in Low Power Mode against a packaged int8-base
+plan in a full run, so the two are not like for like, and the cause was
+not investigated. On the CPU the relaxed plan (Accelerate) is 195.1
+against 481.9 ms exact, 2.47×, 0.92× of torch.compile CPU's step.
+
+**Where the exact CPU step goes** (`half/profile_summary.json`): frozen-
+weight GEMMs 72 %, the rank-16 LoRA GEMMs 12 %, attention 11 %; 91.2
+GFLOP of GEMM work a step, 189 GFLOP/s over the whole step against 468 on
+the relaxed path. The serialized Metal profile (attribution only): the
+LoRA family 42 % of kernel time, frozen GEMMs 25 %, the optimizer 11 %.
+
+**Two measurement notes.** The harness's 40- and 160-step runs read SeeAI
+`metal`'s step at 60–68 ms on this model where 300- and 600-step runs
+give 77–82 and the probe 79.1: the quality-run slope is the number. And
+the default `seeml-bench` fixtures run twice back to back differ by 0.2 %
+at the median and 2.0 % at most (`fixtures/`), this session's noise floor.
+
+Not run: a numerics certificate, the int8 base, the attention sweep, the
+scale ladder, long sequences. Raw summaries in
+`docs/ledger/k3-standin-2026-11-30/`.
+
 ## Tier C — Memory (the gate that refuses compiles)
 
 | metric | definition | what it gates |

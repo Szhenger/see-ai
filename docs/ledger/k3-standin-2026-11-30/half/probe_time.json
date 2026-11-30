@@ -1,0 +1,38 @@
+{
+ "exact_metal": {
+  "backend": "metal",
+  "section": "train",
+  "executions": 30,
+  "ms_median": 79.1101,
+  "ms_min": 74.94,
+  "ms_max": 91.4883,
+  "relaxed_executions": 0
+ },
+ "exact_cpu": {
+  "backend": "cpu",
+  "section": "train",
+  "executions": 6,
+  "ms_median": 481.8558,
+  "ms_min": 459.0429,
+  "ms_max": 524.3412,
+  "relaxed_executions": 0
+ },
+ "relaxed_metal": {
+  "backend": "metal",
+  "section": "train",
+  "executions": 30,
+  "ms_median": 76.2816,
+  "ms_min": 71.3651,
+  "ms_max": 85.9075,
+  "relaxed_executions": 3330
+ },
+ "relaxed_cpu": {
+  "backend": "cpu",
+  "section": "train",
+  "executions": 6,
+  "ms_median": 195.09,
+  "ms_min": 194.555,
+  "ms_max": 197.7245,
+  "relaxed_executions": 666
+ }
+}

@@ -1,0 +1,102 @@
+{
+ "rows": [
+  {
+   "fixture": "mlp_64x512x3",
+   "threads": "1",
+   "cpu_a": 15135,
+   "cpu_b": 15087,
+   "aa_delta": -0.0031714568880079285,
+   "metal": null
+  },
+  {
+   "fixture": "mlp_64x512x3",
+   "threads": "10",
+   "cpu_a": 27471,
+   "cpu_b": 27599,
+   "aa_delta": 0.004659459065924065,
+   "metal": 37109
+  },
+  {
+   "fixture": "mlp_128x1024x2",
+   "threads": "1",
+   "cpu_a": 7607,
+   "cpu_b": 7593,
+   "aa_delta": -0.0018404101485473905,
+   "metal": null
+  },
+  {
+   "fixture": "mlp_128x1024x2",
+   "threads": "10",
+   "cpu_a": 19529,
+   "cpu_b": 19487,
+   "aa_delta": -0.0021506477546213323,
+   "metal": 37892
+  },
+  {
+   "fixture": "dec_v256_d128_s32",
+   "threads": "1",
+   "cpu_a": 6728,
+   "cpu_b": 6733,
+   "aa_delta": 0.0007431629013079667,
+   "metal": null
+  },
+  {
+   "fixture": "dec_v256_d128_s32",
+   "threads": "10",
+   "cpu_a": 10185,
+   "cpu_b": 10197,
+   "aa_delta": 0.00117820324005891,
+   "metal": 42215
+  },
+  {
+   "fixture": "dec_v256_d128_s128",
+   "threads": "1",
+   "cpu_a": 4802,
+   "cpu_b": 4812,
+   "aa_delta": 0.0020824656393169513,
+   "metal": null
+  },
+  {
+   "fixture": "dec_v256_d128_s128",
+   "threads": "10",
+   "cpu_a": 9323,
+   "cpu_b": 9301,
+   "aa_delta": -0.0023597554435267616,
+   "metal": 38144
+  },
+  {
+   "fixture": "dec_v512_d192_s32",
+   "threads": "1",
+   "cpu_a": 3468,
+   "cpu_b": 3480,
+   "aa_delta": 0.0034602076124567475,
+   "metal": null
+  },
+  {
+   "fixture": "dec_v512_d192_s32",
+   "threads": "10",
+   "cpu_a": 7658,
+   "cpu_b": 7658,
+   "aa_delta": 0.0,
+   "metal": 35330
+  },
+  {
+   "fixture": "tok_v64_d64_s16",
+   "threads": "1",
+   "cpu_a": 86154,
+   "cpu_b": 86048,
+   "aa_delta": -0.0012303549457947397,
+   "metal": null
+  },
+  {
+   "fixture": "tok_v64_d64_s16",
+   "threads": "10",
+   "cpu_a": 61828,
+   "cpu_b": 63085,
+   "aa_delta": 0.020330594552629876,
+   "metal": 131010
+  }
+ ],
+ "aa_max": 0.020330594552629876,
+ "aa_median": 0.0021506477546213323
+}

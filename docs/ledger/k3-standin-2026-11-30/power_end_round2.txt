@@ -1,0 +1,1 @@
+ -InternalBattery-0 (id=35520611)	59%; discharging; 3:44 rem

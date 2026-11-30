@@ -1,0 +1,6 @@
+hf import: tokenizer section 155675 bytes, 8192 tokens, 7936 merges, 0 special, hash 8821e1a18d021cbc
+text corpus: 196149 tokens -> 763 records of 257, tokenizer hash 8821e1a18d021cbc
+wrote out/bench-k3-2026-11-30/k3s.smf (8 decoder blocks, seq_len=256, heads=4, vocab=8192, token-native, rope_base=10000, tokenizer section)
+wrote out/bench-k3-2026-11-30/k3s.sds (763 records, seq_len=256, token-native, SDS v3)
+hf parity: max |Δ logits| = 4.05e-06 (max |logits| 2.27) vs transformers
+wrote out/bench-k3-2026-11-30/k3s.smf.export.json (the export report: tokenizer parity not run, logits parity run)

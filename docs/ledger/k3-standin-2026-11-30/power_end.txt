@@ -1,0 +1,2 @@
+Mon Nov 30 16:53:14 UTC 2026
+ -InternalBattery-0 (id=35520611)	87%; discharging; 4:30 remaining present: true

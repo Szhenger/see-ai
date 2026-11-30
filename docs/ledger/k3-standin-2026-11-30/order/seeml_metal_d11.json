@@ -1,0 +1,535 @@
+{
+ "schema": 1,
+ "system": "SeeML",
+ "backend": "metal",
+ "precision": "f32",
+ "host": {
+  "platform": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "python": "3.14.7",
+  "seeml_threads": "10",
+  "cpu": "Apple M5"
+ },
+ "package": "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/pkg_s42",
+ "seeml_version": "1.2.4",
+ "plan_version": 26,
+ "plan_hash": "ad1288576cde4ee0",
+ "precision_flag": "f32",
+ "relaxed_gemms": 0,
+ "relaxed_attention": 0,
+ "host_key": "arm64;Apple M5;cores=10;l1d=65536;l2=6291456;simd=4",
+ "device": "Apple M5, rodata zero-copy, relaxed GEMMs on tensor ops",
+ "threads": 10,
+ "config": {
+  "steps": 300,
+  "tokens_per_step": 512,
+  "lo": 40,
+  "hi": 160,
+  "repeats": 2,
+  "scale": 2
+ },
+ "records_digest": "f63797a5dda82f00",
+ "adapters": 57,
+ "adapter_params": 1787904,
+ "arena_bytes": 476549248,
+ "plan_bytes": 207437824,
+ "step_ms": 78.78571428571429,
+ "step_ms_lohi": 76.29166666666666,
+ "step_ms_min": 75.58333333333334,
+ "step_ms_max": 76.99999999999999,
+ "tokens_per_s": 6498.640072529464,
+ "it_per_s": 12.69265639165911,
+ "tokens_per_step": 512,
+ "intercept_s": 3.603333333333334,
+ "val_loss": [
+  9.1182394,
+  6.8632994
+ ],
+ "val_acc": [
+  0.00025699014,
+  0.059313323
+ ],
+ "train_loss": [
+  9.073698,
+  6.6596212
+ ],
+ "verdict": "accepted",
+ "committed": true,
+ "lifecycle": {
+  "load_s": 0.2115,
+  "data_s": 0.0009,
+  "train_s": 26.0564,
+  "eval_s": 2.5259,
+  "evaluations": 2,
+  "merge_s": 0.0455,
+  "commit_s": 0.2674,
+  "wall_s": 26.6993
+ },
+ "relaxed_executions": 0,
+ "committed_sha256": "ca9b63d450042ef44afeb32aa9476c4ba236d45052c6756875a7c8bd4f075639",
+ "suspect": false,
+ "wall_quality_s": 26.84,
+ "peak_rss_bytes": 712376320,
+ "energy": {
+  "attribution": "whole-SoC",
+  "available": true,
+  "compute": "gpu",
+  "scope": [
+   "GPU Energy"
+  ],
+  "burst": [],
+  "joules": {
+   "GPU Energy": 180.796320465
+  },
+  "reason": null,
+  "j_per_step": 0.5494110086999999,
+  "j_per_token": 0.0010730683763671874
+ },
+ "runs": [
+  {
+   "steps": 40,
+   "exit": 0,
+   "wall_s": 6.69,
+   "peak_rss_bytes": 712212480,
+   "report": {
+    "schema": 3,
+    "backend": "metal",
+    "device": "Apple M5, rodata zero-copy, relaxed GEMMs on tensor ops",
+    "relaxed_executions": 0,
+    "plan": {
+     "source": "embedded",
+     "path": null,
+     "bytes": 207437824
+    },
+    "steps": 40,
+    "train_loss": [
+     9.1114902,
+     8.7678471
+    ],
+    "validation_loss": [
+     9.1182394,
+     8.6677761
+    ],
+    "validation_scores": "plan",
+    "validation_accuracy": [
+     0.00025699014,
+     0.038188733
+    ],
+    "lifecycle": {
+     "load_s": 0.4063,
+     "data_s": 0.0026,
+     "train_s": 5.6176,
+     "eval_s": 2.5326,
+     "evaluations": 2,
+     "merge_s": 0.0473,
+     "commit_s": 0.3471,
+     "wall_s": 6.5488
+    },
+    "runtime": {
+     "model_hash": "a43f5e6a3c651d3a",
+     "tokenizer_hash": "8821e1a18d021cbc",
+     "recipe_hash": "0709e682c6448ade",
+     "device_bytes": 683987072,
+     "flops_per_step": 97674854400,
+     "backend": "metal",
+     "threads": 10,
+     "steps": 40,
+     "measured_step_ms": 77.11899467500001,
+     "achieved_gflops": 1266.547298906422,
+     "peak_rss_bytes": 710852608,
+     "rss_over_planned": 1.039277841789384,
+     "train_loss_first": 9.111490249633789,
+     "train_loss_last": 8.767847061157227,
+     "validation_loss_first": 9.118239402770996,
+     "validation_loss_last": 8.667776107788086,
+     "label_entropy": 6.649582670873316,
+     "validation_accuracy": 0.03818873316049576,
+     "energy_meter": "IOReport GPU Energy",
+     "energy_joules": 38.791816827000005,
+     "energy_per_token": 0.0018941316810058596,
+     "verdict": "accepted"
+    },
+    "gate": {
+     "min_improvement": 0,
+     "require_accuracy": false,
+     "loss_ok": true,
+     "accuracy_measured": true,
+     "accuracy_ok": true,
+     "forced": false
+    },
+    "verdict": "accepted",
+    "committed": true
+   },
+   "committed_sha256": "a22fa88c41b9bb2596e57e592613cf41333a7cc085bf2e419eb5b5d7f782d5ff",
+   "energy": {
+    "available": true,
+    "attribution": "whole-SoC",
+    "scope": [
+     "GPU Energy"
+    ],
+    "burst": [],
+    "joules": {
+     "GPU Energy": 38.863262598000006
+    },
+    "reason": null
+   },
+   "device": "Apple M5, rodata zero-copy, relaxed GEMMs on tensor ops"
+  },
+  {
+   "steps": 160,
+   "exit": 0,
+   "wall_s": 15.93,
+   "peak_rss_bytes": 712261632,
+   "report": {
+    "schema": 3,
+    "backend": "metal",
+    "device": "Apple M5, rodata zero-copy, relaxed GEMMs on tensor ops",
+    "relaxed_executions": 0,
+    "plan": {
+     "source": "embedded",
+     "path": null,
+     "bytes": 207437824
+    },
+    "steps": 160,
+    "train_loss": [
+     9.073698,
+     6.8448787
+    ],
+    "validation_loss": [
+     9.1182394,
+     6.8764057
+    ],
+    "validation_scores": "plan",
+    "validation_accuracy": [
+     0.00025699014,
+     0.047183387
+    ],
+    "lifecycle": {
+     "load_s": 0.3237,
+     "data_s": 0.0008,
+     "train_s": 14.9023,
+     "eval_s": 2.5886,
+     "evaluations": 2,
+     "merge_s": 0.0467,
+     "commit_s": 0.3283,
+     "wall_s": 15.7176
+    },
+    "runtime": {
+     "model_hash": "a43f5e6a3c651d3a",
+     "tokenizer_hash": "8821e1a18d021cbc",
+     "recipe_hash": "0709e682c6448ade",
+     "device_bytes": 683987072,
+     "flops_per_step": 97674854400,
+     "backend": "metal",
+     "threads": 10,
+     "steps": 160,
+     "measured_step_ms": 76.95967081250004,
+     "achieved_gflops": 1269.1693372489756,
+     "peak_rss_bytes": 710868992,
+     "rss_over_planned": 1.0393017954584967,
+     "train_loss_first": 9.073698043823242,
+     "train_loss_last": 6.844878673553467,
+     "validation_loss_first": 9.118239402770996,
+     "validation_loss_last": 6.876405715942383,
+     "label_entropy": 6.649582670873316,
+     "validation_accuracy": 0.047183386981487274,
+     "energy_meter": "IOReport GPU Energy",
+     "energy_joules": 103.98888720800001,
+     "energy_per_token": 0.0012693955958007813,
+     "verdict": "accepted"
+    },
+    "gate": {
+     "min_improvement": 0,
+     "require_accuracy": false,
+     "loss_ok": true,
+     "accuracy_measured": true,
+     "accuracy_ok": true,
+     "forced": false
+    },
+    "verdict": "accepted",
+    "committed": true
+   },
+   "committed_sha256": "feee3775ff53a427a6b572cc5b83f87a1644ea2c2ab4604a7b65a2c47ac71975",
+   "energy": {
+    "available": true,
+    "attribution": "whole-SoC",
+    "scope": [
+     "GPU Energy"
+    ],
+    "burst": [],
+    "joules": {
+     "GPU Energy": 104.100498548
+    },
+    "reason": null
+   },
+   "device": "Apple M5, rodata zero-copy, relaxed GEMMs on tensor ops"
+  },
+  {
+   "steps": 40,
+   "exit": 0,
+   "wall_s": 6.62,
+   "peak_rss_bytes": 712376320,
+   "report": {
+    "schema": 3,
+    "backend": "metal",
+    "device": "Apple M5, rodata zero-copy, relaxed GEMMs on tensor ops",
+    "relaxed_executions": 0,
+    "plan": {
+     "source": "embedded",
+     "path": null,
+     "bytes": 207437824
+    },
+    "steps": 40,
+    "train_loss": [
+     9.1114902,
+     8.7678471
+    ],
+    "validation_loss": [
+     9.1182394,
+     8.6677761
+    ],
+    "validation_scores": "plan",
+    "validation_accuracy": [
+     0.00025699014,
+     0.038188733
+    ],
+    "lifecycle": {
+     "load_s": 0.3795,
+     "data_s": 0.0048,
+     "train_s": 5.5879,
+     "eval_s": 2.4937,
+     "evaluations": 2,
+     "merge_s": 0.0451,
+     "commit_s": 0.33,
+     "wall_s": 6.478
+    },
+    "runtime": {
+     "model_hash": "a43f5e6a3c651d3a",
+     "tokenizer_hash": "8821e1a18d021cbc",
+     "recipe_hash": "0709e682c6448ade",
+     "device_bytes": 683987072,
+     "flops_per_step": 97674854400,
+     "backend": "metal",
+     "threads": 10,
+     "steps": 40,
+     "measured_step_ms": 77.351107325,
+     "achieved_gflops": 1262.7466855724163,
+     "peak_rss_bytes": 710983680,
+     "rss_over_planned": 1.039469471142285,
+     "train_loss_first": 9.111490249633789,
+     "train_loss_last": 8.767847061157227,
+     "validation_loss_first": 9.118239402770996,
+     "validation_loss_last": 8.667776107788086,
+     "label_entropy": 6.649582670873316,
+     "validation_accuracy": 0.03818873316049576,
+     "energy_meter": "IOReport GPU Energy",
+     "energy_joules": 38.825513577,
+     "energy_per_token": 0.0018957770301269532,
+     "verdict": "accepted"
+    },
+    "gate": {
+     "min_improvement": 0,
+     "require_accuracy": false,
+     "loss_ok": true,
+     "accuracy_measured": true,
+     "accuracy_ok": true,
+     "forced": false
+    },
+    "verdict": "accepted",
+    "committed": true
+   },
+   "committed_sha256": "a22fa88c41b9bb2596e57e592613cf41333a7cc085bf2e419eb5b5d7f782d5ff",
+   "energy": {
+    "available": true,
+    "attribution": "whole-SoC",
+    "scope": [
+     "GPU Energy"
+    ],
+    "burst": [],
+    "joules": {
+     "GPU Energy": 38.979209723000004
+    },
+    "reason": null
+   },
+   "device": "Apple M5, rodata zero-copy, relaxed GEMMs on tensor ops"
+  },
+  {
+   "steps": 160,
+   "exit": 0,
+   "wall_s": 15.69,
+   "peak_rss_bytes": 712228864,
+   "report": {
+    "schema": 3,
+    "backend": "metal",
+    "device": "Apple M5, rodata zero-copy, relaxed GEMMs on tensor ops",
+    "relaxed_executions": 0,
+    "plan": {
+     "source": "embedded",
+     "path": null,
+     "bytes": 207437824
+    },
+    "steps": 160,
+    "train_loss": [
+     9.073698,
+     6.8448787
+    ],
+    "validation_loss": [
+     9.1182394,
+     6.8764057
+    ],
+    "validation_scores": "plan",
+    "validation_accuracy": [
+     0.00025699014,
+     0.047183387
+    ],
+    "lifecycle": {
+     "load_s": 0.2066,
+     "data_s": 0.0009,
+     "train_s": 14.8995,
+     "eval_s": 2.4769,
+     "evaluations": 2,
+     "merge_s": 0.0468,
+     "commit_s": 0.2746,
+     "wall_s": 15.5475
+    },
+    "runtime": {
+     "model_hash": "a43f5e6a3c651d3a",
+     "tokenizer_hash": "8821e1a18d021cbc",
+     "recipe_hash": "0709e682c6448ade",
+     "device_bytes": 683987072,
+     "flops_per_step": 97674854400,
+     "backend": "metal",
+     "threads": 10,
+     "steps": 160,
+     "measured_step_ms": 77.63984479375004,
+     "achieved_gflops": 1258.050613824292,
+     "peak_rss_bytes": 710852608,
+     "rss_over_planned": 1.039277841789384,
+     "train_loss_first": 9.073698043823242,
+     "train_loss_last": 6.844878673553467,
+     "validation_loss_first": 9.118239402770996,
+     "validation_loss_last": 6.876405715942383,
+     "label_entropy": 6.649582670873316,
+     "validation_accuracy": 0.047183386981487274,
+     "energy_meter": "IOReport GPU Energy",
+     "energy_joules": 105.51280922000001,
+     "energy_per_token": 0.0012879981594238281,
+     "verdict": "accepted"
+    },
+    "gate": {
+     "min_improvement": 0,
+     "require_accuracy": false,
+     "loss_ok": true,
+     "accuracy_measured": true,
+     "accuracy_ok": true,
+     "forced": false
+    },
+    "verdict": "accepted",
+    "committed": true
+   },
+   "committed_sha256": "feee3775ff53a427a6b572cc5b83f87a1644ea2c2ab4604a7b65a2c47ac71975",
+   "energy": {
+    "available": true,
+    "attribution": "whole-SoC",
+    "scope": [
+     "GPU Energy"
+    ],
+    "burst": [],
+    "joules": {
+     "GPU Energy": 105.60061586100001
+    },
+    "reason": null
+   },
+   "device": "Apple M5, rodata zero-copy, relaxed GEMMs on tensor ops"
+  },
+  {
+   "steps": 300,
+   "exit": 0,
+   "wall_s": 26.84,
+   "peak_rss_bytes": 712228864,
+   "report": {
+    "schema": 3,
+    "backend": "metal",
+    "device": "Apple M5, rodata zero-copy, relaxed GEMMs on tensor ops",
+    "relaxed_executions": 0,
+    "plan": {
+     "source": "embedded",
+     "path": null,
+     "bytes": 207437824
+    },
+    "steps": 300,
+    "train_loss": [
+     9.073698,
+     6.6596212
+    ],
+    "validation_loss": [
+     9.1182394,
+     6.8632994
+    ],
+    "validation_scores": "plan",
+    "validation_accuracy": [
+     0.00025699014,
+     0.059313323
+    ],
+    "lifecycle": {
+     "load_s": 0.2115,
+     "data_s": 0.0009,
+     "train_s": 26.0564,
+     "eval_s": 2.5259,
+     "evaluations": 2,
+     "merge_s": 0.0455,
+     "commit_s": 0.2674,
+     "wall_s": 26.6993
+    },
+    "runtime": {
+     "model_hash": "a43f5e6a3c651d3a",
+     "tokenizer_hash": "8821e1a18d021cbc",
+     "recipe_hash": "0709e682c6448ade",
+     "device_bytes": 683987072,
+     "flops_per_step": 97674854400,
+     "backend": "metal",
+     "threads": 10,
+     "steps": 300,
+     "measured_step_ms": 78.43432653333333,
+     "achieved_gflops": 1245.3074912103664,
+     "peak_rss_bytes": 710852608,
+     "rss_over_planned": 1.039277841789384,
+     "train_loss_first": 9.073698043823242,
+     "train_loss_last": 6.659621238708496,
+     "validation_loss_first": 9.118239402770996,
+     "validation_loss_last": 6.863299369812012,
+     "label_entropy": 6.649582670873316,
+     "validation_accuracy": 0.059313323348760605,
+     "energy_meter": "IOReport GPU Energy",
+     "energy_joules": 180.728102124,
+     "energy_per_token": 0.001176615248203125,
+     "verdict": "accepted"
+    },
+    "gate": {
+     "min_improvement": 0,
+     "require_accuracy": false,
+     "loss_ok": true,
+     "accuracy_measured": true,
+     "accuracy_ok": true,
+     "forced": false
+    },
+    "verdict": "accepted",
+    "committed": true
+   },
+   "committed_sha256": "ca9b63d450042ef44afeb32aa9476c4ba236d45052c6756875a7c8bd4f075639",
+   "energy": {
+    "available": true,
+    "attribution": "whole-SoC",
+    "scope": [
+     "GPU Energy"
+    ],
+    "burst": [],
+    "joules": {
+     "GPU Energy": 180.796320465
+    },
+    "reason": null
+   },
+   "device": "Apple M5, rodata zero-copy, relaxed GEMMs on tensor ops"
+  }
+ ]
+}

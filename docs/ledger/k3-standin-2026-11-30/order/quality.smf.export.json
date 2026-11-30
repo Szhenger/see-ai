@@ -1,0 +1,9 @@
+{
+ "schema": 1,
+ "smf_hash": "7f0824d83d4e8b46",
+ "tokenizer_hash": "8821e1a18d021cbc",
+ "tokenizer_parity_checked": false,
+ "tokenizer_parity_ids": 0,
+ "logits_parity_checked": false,
+ "logits_parity_max_delta": 0.0
+}

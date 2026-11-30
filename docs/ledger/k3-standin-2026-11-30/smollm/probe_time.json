@@ -1,0 +1,20 @@
+{
+ "exact": {
+  "backend": "metal",
+  "section": "train",
+  "executions": 20,
+  "ms_median": 227.9706,
+  "ms_min": 224.7678,
+  "ms_max": 237.1698,
+  "relaxed_executions": 0
+ },
+ "relaxed": {
+  "backend": "metal",
+  "section": "train",
+  "executions": 20,
+  "ms_median": 235.8615,
+  "ms_min": 219.5871,
+  "ms_max": 287.2439,
+  "relaxed_executions": 8380
+ }
+}

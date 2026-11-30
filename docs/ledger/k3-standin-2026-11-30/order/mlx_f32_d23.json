@@ -1,0 +1,86 @@
+{
+ "schema": 1,
+ "system": "MLX-LM LoRA",
+ "backend": "gpu",
+ "precision": "f32",
+ "host": {
+  "platform": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "python": "3.14.7",
+  "seeml_threads": null,
+  "cpu": "Apple M5"
+ },
+ "model_dir": "~/SeeAI/see-ai/.claude/worktrees/review-2026-11-25/out/bench-k3-2026-11-30/k3s_hf",
+ "mlx": "0.32.2",
+ "mlx_lm": "0.31.3",
+ "mlx_enable_tf32": "0",
+ "records_digest": "f63797a5dda82f00",
+ "records": {
+  "total": 763,
+  "train": 687,
+  "val": 76
+ },
+ "config": {
+  "rank": 16,
+  "alpha": 32.0,
+  "scale": 2.0,
+  "lr": 0.0001,
+  "weight_decay": 0.01,
+  "optimizer": "adamw",
+  "bias_correction": true,
+  "schedule": "const",
+  "clip": 0,
+  "batch_records": 2,
+  "seq_len": 256,
+  "tokens_per_step": 512,
+  "steps": 300,
+  "targets": [
+   "self_attn.q_proj",
+   "self_attn.k_proj",
+   "self_attn.v_proj",
+   "self_attn.o_proj",
+   "mlp.gate_proj",
+   "mlp.up_proj",
+   "mlp.down_proj",
+   "lm_head"
+  ],
+  "seed": 23
+ },
+ "adapter_params": 1787904,
+ "load_s": 0.0733149159932509,
+ "step_ms": 81.233487627469,
+ "tokens_per_s": 6302.819378480899,
+ "it_per_s": 12.310194098595506,
+ "tokens_per_step": 512,
+ "tokens_per_step_mlx_count": 512.0,
+ "train_wall_s": 27.49366808310151,
+ "train_loss": [
+  9.120257568359374,
+  6.656127166748047
+ ],
+ "val_loss": [
+  9.118239201997456,
+  6.866705907018561
+ ],
+ "val_acc": [
+  0.00025699013157894735,
+  0.05684621710526316
+ ],
+ "peak_device_bytes": 905244756,
+ "peak_rss_bytes": 701349888,
+ "energy": {
+  "attribution": "whole-SoC",
+  "available": true,
+  "compute": "gpu",
+  "scope": [
+   "GPU Energy"
+  ],
+  "burst": [],
+  "joules": {
+   "GPU Energy": 144.760390312
+  },
+  "reason": null,
+  "j_per_step": 0.4825346343733333,
+  "j_per_token": 0.0009424504577604167
+ }
+}

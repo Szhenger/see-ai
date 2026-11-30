@@ -1,0 +1,86 @@
+{
+ "schema": 1,
+ "system": "MLX-LM LoRA",
+ "backend": "gpu",
+ "precision": "bf16",
+ "host": {
+  "platform": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "python": "3.14.7",
+  "seeml_threads": null,
+  "cpu": "Apple M5"
+ },
+ "model_dir": "~/.cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots/1d461723eec654e65efdc40cf49301c89c0c92f4/",
+ "mlx": "0.32.2",
+ "mlx_lm": "0.31.3",
+ "mlx_enable_tf32": null,
+ "records_digest": "213eb757c512af42",
+ "records": {
+  "total": 1714,
+  "train": 1543,
+  "val": 171
+ },
+ "config": {
+  "rank": 8,
+  "alpha": 16.0,
+  "scale": 2.0,
+  "lr": 0.0001,
+  "weight_decay": 0.01,
+  "optimizer": "adamw",
+  "bias_correction": true,
+  "schedule": "const",
+  "clip": 0,
+  "batch_records": 4,
+  "seq_len": 128,
+  "tokens_per_step": 512,
+  "steps": 300,
+  "targets": [
+   "self_attn.q_proj",
+   "self_attn.k_proj",
+   "self_attn.v_proj",
+   "self_attn.o_proj",
+   "mlp.gate_proj",
+   "mlp.up_proj",
+   "mlp.down_proj",
+   "lm_head"
+  ],
+  "seed": 7
+ },
+ "adapter_params": 2840064,
+ "load_s": 0.22240637498907745,
+ "step_ms": 115.96295839408411,
+ "tokens_per_s": 4415.202984560282,
+ "it_per_s": 8.6234433292193,
+ "tokens_per_step": 512,
+ "tokens_per_step_mlx_count": 512.0,
+ "train_wall_s": 39.87313591700513,
+ "train_loss": [
+  4.724362182617187,
+  3.7821678161621093
+ ],
+ "val_loss": [
+  4.708590903477362,
+  3.9855576453850285
+ ],
+ "val_acc": [
+  0.25027412280701755,
+  0.28860562865497075
+ ],
+ "peak_device_bytes": 1232433428,
+ "peak_rss_bytes": 1102446592,
+ "energy": {
+  "attribution": "whole-SoC",
+  "available": true,
+  "compute": "gpu",
+  "scope": [
+   "GPU Energy"
+  ],
+  "burst": [],
+  "joules": {
+   "GPU Energy": 183.51426571300001
+  },
+  "reason": null,
+  "j_per_step": 0.6117142190433333,
+  "j_per_token": 0.0011947543340690104
+ }
+}
