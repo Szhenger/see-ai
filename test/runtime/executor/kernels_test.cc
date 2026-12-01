@@ -633,6 +633,146 @@ struct ScopedThreads {
   ~ScopedThreads() { seeml::update::SetParallelThreadCount(0); }
 };
 
+// --- A vocabulary-width row: the softmax sum is not an f32 accumulation ------
+//
+// A language-model head's row has one or two large exponentials and a long
+// tail of small ones. Summed one at a time in f32 the tail falls below the
+// running sum's last bit and is dropped: at Qwen2.5-0.5B's 151,936 classes
+// the reference backend's loss read 4.6e-4 low and every probability that
+// much high (measured 2026-11-30). The rows below have that shape; the
+// references are the log-sum-exp in f64.
+
+constexpr size_t kWideC = 151936;
+
+/// `rows` rows of kWideC logits: a tail spread over [-14, -4) and three
+/// peaks a row, from a fixed LCG (no <random> distribution: those differ
+/// across standard libraries).
+std::vector<float> WideLogits(size_t rows, uint32_t seed) {
+  std::vector<float> x(rows * kWideC);
+  uint32_t s = seed;
+  auto unit = [&s] {
+    s = s * 1664525u + 1013904223u;
+    return static_cast<float>(s >> 8) * (1.0f / 16777216.0f);
+  };
+  for (size_t r = 0; r < rows; ++r) {
+    float* row = x.data() + r * kWideC;
+    for (size_t c = 0; c < kWideC; ++c) row[c] = -4.0f - 10.0f * unit();
+    row[(r * 7919 + 13) % kWideC] = 0.0f;
+    row[(r * 104729 + 977) % kWideC] = -0.5f;
+    row[(r * 1299709 + 31) % kWideC] = -1.5f;
+  }
+  return x;
+}
+
+/// log softmax(row * inv_T) in f64, the whole row.
+std::vector<double> LogSoftmaxF64(const float* row, float inv_T) {
+  std::vector<double> out(kWideC);
+  double max_v = static_cast<double>(row[0] * inv_T);
+  for (size_t c = 1; c < kWideC; ++c)
+    max_v = std::max(max_v, static_cast<double>(row[c] * inv_T));
+  double sum = 0.0;
+  for (size_t c = 0; c < kWideC; ++c)
+    sum += std::exp(static_cast<double>(row[c] * inv_T) - max_v);
+  const double log_sum = std::log(sum);
+  for (size_t c = 0; c < kWideC; ++c)
+    out[c] = static_cast<double>(row[c] * inv_T) - max_v - log_sum;
+  return out;
+}
+
+TEST(SoftmaxXEnt, AVocabularyWidthRowSumsToOneAndMatchesF64) {
+  const size_t N = 6;
+  const std::vector<float> logits = WideLogits(N, 0x5eed);
+  // Labels on a peak, on the tail, and (masked variant) absent.
+  std::vector<int32_t> labels(N);
+  for (size_t r = 0; r < N; ++r)
+    labels[r] = static_cast<int32_t>(r % 2 ? (r * 7919 + 13) % kWideC
+                                           : (r * 50021 + 5) % kWideC);
+  double ref = 0.0, ref_masked = 0.0;
+  size_t targets = 0;
+  std::vector<int32_t> masked = labels;
+  masked[1] = masked[4] = -1;
+  for (size_t r = 0; r < N; ++r) {
+    const double nll = -LogSoftmaxF64(logits.data() + r * kWideC,
+                                      1.0f)[static_cast<size_t>(labels[r])];
+    ref += nll;
+    if (masked[r] >= 0) {
+      ref_masked += nll;
+      ++targets;
+    }
+  }
+  ref /= static_cast<double>(N);
+  ref_masked /= static_cast<double>(targets);
+
+  std::vector<float> probs(N * kWideC), probs_wide(N * kWideC);
+  float loss = 0.0f, loss_wide = 0.0f, loss_masked = 0.0f;
+  {
+    ScopedThreads one(1);
+    k::SoftmaxXEntFwd(logits.data(), labels.data(), &loss, probs.data(), N,
+                      kWideC);
+  }
+  {
+    ScopedThreads four(4);
+    k::SoftmaxXEntFwd(logits.data(), labels.data(), &loss_wide,
+                      probs_wide.data(), N, kWideC);
+  }
+  // The f32 accumulation missed these by 1e-4 and more.
+  EXPECT_NEAR(loss, ref, 2e-6);
+  for (size_t r = 0; r < N; ++r) {
+    double total = 0.0;
+    for (size_t c = 0; c < kWideC; ++c)
+      total += static_cast<double>(probs[r * kWideC + c]);
+    EXPECT_NEAR(total, 1.0, 1e-6);
+  }
+  // One row, one order: the thread count changes no bit.
+  EXPECT_EQ(std::bit_cast<uint32_t>(loss), std::bit_cast<uint32_t>(loss_wide));
+  EXPECT_EQ(std::memcmp(probs.data(), probs_wide.data(),
+                        probs.size() * sizeof(float)),
+            0);
+
+  // The gradient is built on the same probabilities: a row's sums to zero.
+  const float seed = 1.0f;
+  std::vector<float> d(N * kWideC);
+  k::SoftmaxXEntBwd(probs.data(), labels.data(), &seed, d.data(), N, kWideC);
+  for (size_t r = 0; r < N; ++r) {
+    double total = 0.0;
+    for (size_t c = 0; c < kWideC; ++c)
+      total += static_cast<double>(d[r * kWideC + c]);
+    EXPECT_NEAR(total * static_cast<double>(N), 0.0, 1e-6);
+  }
+
+  k::SoftmaxXEntMaskedFwd(logits.data(), masked.data(), &loss_masked,
+                          probs_wide.data(), N, kWideC);
+  EXPECT_NEAR(loss_masked, ref_masked, 2e-6);
+}
+
+TEST(KLDistill, AVocabularyWidthRowMatchesF64) {
+  const size_t N = 2;
+  const float T = 2.0f;
+  const std::vector<float> student = WideLogits(N, 0x5eed);
+  const std::vector<float> teacher = WideLogits(N, 0xfeed);
+  double ref = 0.0;
+  for (size_t r = 0; r < N; ++r) {
+    const std::vector<double> ls =
+        LogSoftmaxF64(student.data() + r * kWideC, 1.0f / T);
+    const std::vector<double> lt =
+        LogSoftmaxF64(teacher.data() + r * kWideC, 1.0f / T);
+    for (size_t c = 0; c < kWideC; ++c)
+      ref += std::exp(lt[c]) * (lt[c] - ls[c]);
+  }
+  ref /= static_cast<double>(N);
+  std::vector<float> p_s(N * kWideC), p_t(N * kWideC);
+  float loss = 0.0f;
+  k::KLDistillFwd(student.data(), teacher.data(), &loss, p_s.data(), p_t.data(),
+                  N, kWideC, T, 1.0f);
+  EXPECT_NEAR(loss, ref, 2e-6);
+  for (size_t r = 0; r < N; ++r) {
+    double total = 0.0;
+    for (size_t c = 0; c < kWideC; ++c)
+      total += static_cast<double>(p_t[r * kWideC + c]);
+    EXPECT_NEAR(total, 1.0, 1e-6);
+  }
+}
+
 template <typename Fn>
 std::vector<float> RunAtWidth(size_t threads, size_t out_size, Fn&& fill) {
   ScopedThreads scoped(threads);
