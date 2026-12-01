@@ -149,6 +149,211 @@ class RecordsTest(unittest.TestCase):
             self.assertIn("8 records of 4 ids (7 train, 1 held out)", out.getvalue())
 
 
+class TwinOptionsTest(unittest.TestCase):
+    """The torch row's options for holding a SeeAI row to the same
+    parametrization and batch order (2026-12-01): on Qwen2.5-0.5B a 0.039-nat
+    gap over three batch orders did not replicate over five more, and neither
+    question it left — do SeeAI's larger k/v adapters matter, does the order —
+    could be run without them."""
+
+    def test_the_seeml_order_is_the_oracles_feeder(self):
+        sys.path.insert(0, os.path.join(REPO, "tool"))
+        import frontier_exec as fe
+        for n, seed in ((7, 0), (53, 7), (53, 43)):
+            feeder = fe.Corpus.__new__(fe.Corpus)
+            feeder.num_samples, feeder.cursor, feeder.order = n, 0, None
+            feeder.enable_shuffle(seed)
+            want = [feeder._next() for _ in range(3 * n + 2)]
+            order = fr.seeml_order(n, seed)
+            got = [next(order) for _ in range(3 * n + 2)]
+            self.assertEqual(got, want)
+            # an epoch is a permutation, and the next one is another
+            self.assertEqual(sorted(got[:n]), list(range(n)))
+            self.assertEqual(sorted(got[n:2 * n]), list(range(n)))
+        a, b = fr.seeml_order(53, 7), fr.seeml_order(53, 43)
+        self.assertNotEqual([next(a) for _ in range(53)],
+                            [next(b) for _ in range(53)])
+
+    def test_the_twin_start_values_are_the_compilers(self):
+        # seeml_lora_a ports SeedPersistentImage. The words below are read
+        # from a compiled Qwen2.5-0.5B plan's persistent image (--lora-seed
+        # 42; adapters l0.wq, l0.w_down and w_head: first three elements and
+        # the last); on 2026-12-01 the port matched that image and a
+        # --lora-seed 43 one on all 169 adapters, every bit.
+        if np is None:
+            self.skipTest("needs numpy (tier 1)")
+        golden = {(0, 896): (0xBC3B53E3, 0x3D422D01, 0x3B658975, 0x3D788B9F),
+                  (6, 4864): (0xBC514213, 0x3A0310DD, 0xBCBB9949, 0x3B8E5139),
+                  (168, 896): (0x3D24972C, 0xBC9EEDAD, 0xBC9182D2, 0x3CB85DF1)}
+        for (index, k), words in golden.items():
+            a = fr.seeml_lora_a(np, 42, index, k, 8)
+            self.assertEqual(a.shape, (k, 8))
+            self.assertEqual(a.dtype, np.float32)
+            flat = a.reshape(-1).view(np.uint32)
+            got = [int(flat[0]), int(flat[1]), int(flat[2]), int(flat[-1])]
+            # numpy's log / cos may round the double differently from the
+            # C library's: at most the f32's last bit.
+            for g, w in zip(got, words):
+                self.assertLessEqual(abs(g - w), 1)
+        # one adapter per seed + index: the next seed's adapter 0 is this
+        # seed's adapter 1
+        self.assertTrue(np.array_equal(fr.seeml_lora_a(np, 43, 0, 16, 2),
+                                       fr.seeml_lora_a(np, 42, 1, 16, 2)))
+        # the compiler's order: a block's seven, block by block, the head last
+        self.assertEqual(fr.seeml_adapter_index(0, "q_proj", 24), 0)
+        self.assertEqual(fr.seeml_adapter_index(0, "down_proj", 24), 6)
+        self.assertEqual(fr.seeml_adapter_index(1, "k_proj", 24), 8)
+        self.assertEqual(fr.seeml_adapter_index(0, "lm_head", 24), 168)
+
+    def test_a_seeml_checkpoints_adapters_are_read_and_a_wrong_one_refused(self):
+        # read_seeml_adapters: the persistent segment begins with the
+        # adapters in order, A then B, and a checkpoint's payload is that
+        # segment. A plan and its checkpoint are assembled here by hand (no
+        # C++ tools): two adapters, optimizer state after them.
+        if np is None:
+            self.skipTest("needs numpy (tier 1)")
+        from frontier_exec_test import assemble
+        from seeml import formats
+        shapes = [{"weight": "l0.wq", "k": 6, "m": 5, "rank": 2},
+                  {"weight": "w_head", "k": 6, "m": 9, "rank": 2}]
+        seed = 11
+        a = [fr.seeml_lora_a(np, seed, i, d["k"], d["rank"])
+             for i, d in enumerate(shapes)]
+        b0 = [np.zeros((d["rank"], d["m"]), "<f4") for d in shapes]
+        tail = np.arange(7, dtype="<f4").tobytes()  # moments, counters, ...
+
+        def segment(bs):
+            return b"".join(x.astype("<f4").tobytes()
+                            for pair in zip(a, bs) for x in pair) + tail
+
+        start = segment(b0)
+        trained_a = [x + 0.5 for x in a]
+        trained_b = [np.full_like(x, i + 1.25) for i, x in enumerate(b0)]
+        trained = b"".join(x.astype("<f4").tobytes() for pair in
+                           zip(trained_a, trained_b) for x in pair) + tail
+
+        def checkpoint(path, payload, step=66, plan_hash=0, magic=formats.SEKP_MAGIC):
+            head = formats.CKPT_HEADER.pack(magic, formats.SEKP_VERSION, plan_hash,
+                                            step, len(start), 0)
+            with open(path, "wb") as f:
+                f.write(head.ljust(formats.SEKP_HEADER_BYTES, b"\0") + payload)
+
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "update_plan.seeu"), "wb") as f:
+                f.write(assemble(len(start) + 64, persistent=start))
+            with open(os.path.join(d, "report.json"), "w") as f:
+                json.dump({"adapters": shapes}, f)
+            ck = os.path.join(d, "c.sekp")
+            checkpoint(ck, trained)
+            step, got = fr.read_seeml_adapters(np, d, ck, seed)
+            self.assertEqual(step, 66)
+            self.assertEqual(len(got), 2)
+            for (ga, gb), wa, wb, shape in zip(got, trained_a, trained_b, shapes):
+                self.assertEqual(ga.shape, (shape["k"], shape["rank"]))
+                self.assertEqual(gb.shape, (shape["rank"], shape["m"]))
+                self.assertTrue(np.array_equal(ga, wa.astype("<f4")))
+                self.assertTrue(np.array_equal(gb, wb))
+
+            def refused(**over):
+                bad = os.path.join(d, "bad.sekp")
+                payload = over.pop("payload", trained)
+                checkpoint(bad, payload, **over)
+                with self.assertRaises(SystemExit) as e:
+                    fr.read_seeml_adapters(np, d, bad, over.pop("seed", seed))
+                return str(e.exception)
+
+            self.assertIn("not a SeeAI checkpoint", refused(magic=1))
+            self.assertIn("another plan", refused(plan_hash=7))
+            self.assertIn("truncated payload", refused(payload=trained[:40]))
+            # the layout is checked against the plan's own start image: the
+            # wrong --lora-seed means the A at offset 0 is not this draw's
+            with self.assertRaises(SystemExit) as e:
+                fr.read_seeml_adapters(np, d, ck, seed + 100)
+            self.assertIn("start image", str(e.exception))
+            # ... and a report whose shapes put B where A's values are
+            with open(os.path.join(d, "report.json"), "w") as f:
+                json.dump({"adapters": [dict(shapes[0], k=5, m=6), shapes[1]]}, f)
+            with self.assertRaises(SystemExit):
+                fr.read_seeml_adapters(np, d, ck, seed)
+
+    def test_q_and_k_adapters_change_column_order_between_the_stacks(self):
+        # SeeAI stores q_proj / k_proj output features in the rotary
+        # table's interleaved order within a head (export_model.py's
+        # _rope_interleave_order). Reading a checkpoint without this put
+        # l10.wq 98 % away from its twin and the next batch's f64 loss 8e-3
+        # off (2026-12-01); with it, 1e-5.
+        if np is None:
+            self.skipTest("needs numpy (tier 1)")
+        import export_model as em
+        d, heads = 8, 2
+        b = np.arange(3 * heads * d, dtype=np.float32).reshape(3, heads * d)
+        order = em._rope_interleave_order(d)
+        for name in ("q_proj", "k_proj"):
+            s_layout = fr.seeml_b_columns(np, name, b, d, to_seeml=True)
+            for h in range(heads):  # SeeAI column j of a head is HF column order[j]
+                self.assertTrue(np.array_equal(
+                    s_layout[:, h * d:(h + 1) * d], b[:, h * d + order]))
+            self.assertTrue(np.array_equal(
+                fr.seeml_b_columns(np, name, s_layout, d, to_seeml=False), b))
+        for name in ("v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
+                     "lm_head"):
+            self.assertIs(fr.seeml_b_columns(np, name, b, d, to_seeml=True), b)
+
+    def test_eval_at_is_strict(self):
+        self.assertEqual(fr.parse_eval_at("", 300), [])
+        self.assertEqual(fr.parse_eval_at("200,100,100", 300), [100, 200])
+        for bad in ("0", "300", "100,400", "x"):
+            with self.assertRaises(SystemExit):
+                fr.parse_eval_at(bad, 300)
+
+    def test_the_torch_order_is_the_rule_it_replaced(self):
+        # The loop this generator replaced: a randperm per epoch, reshuffled
+        # when the next batch would not fit. Existing reports stay comparable.
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("needs torch (tier 2)")
+        n, batch, seed = 23, 4, 7
+        gen = torch.Generator().manual_seed(seed)
+        perm, cursor, want = torch.randperm(n, generator=gen).numpy(), 0, []
+        for _ in range(17):
+            if cursor + batch > n:
+                perm, cursor = torch.randperm(n, generator=gen).numpy(), 0
+            want.extend(int(j) for j in perm[cursor:cursor + batch])
+            cursor += batch
+        order = fr.torch_order(n, seed, batch)
+        self.assertEqual([next(order) for _ in range(17 * batch)], want)
+
+    def test_expanding_grouped_heads_changes_shapes_not_the_function(self):
+        try:
+            import torch
+            from transformers import LlamaConfig, LlamaForCausalLM
+        except ImportError:
+            self.skipTest("needs torch and transformers (tier 2)")
+        torch.manual_seed(0)
+        config = LlamaConfig(
+            vocab_size=64, hidden_size=48, intermediate_size=96,
+            num_hidden_layers=2, num_attention_heads=6, num_key_value_heads=2,
+            max_position_embeddings=32, attention_bias=True,
+            bos_token_id=None, eos_token_id=None, pad_token_id=None)
+        model = LlamaForCausalLM(config).to(torch.float64).eval()
+        ids = torch.randint(0, 64, (2, 11))
+        with torch.no_grad():
+            before = model(input_ids=ids, use_cache=False).logits
+        self.assertEqual(fr.expand_kv_heads(model), 4)  # k and v, two layers
+        with torch.no_grad():
+            after = model(input_ids=ids, use_cache=False).logits
+        self.assertLess((after - before).abs().max().item(), 1e-12)
+        for layer in model.model.layers:
+            attn = layer.self_attn
+            self.assertEqual(attn.num_key_value_groups, 1)
+            for proj in (attn.k_proj, attn.v_proj):
+                self.assertEqual(tuple(proj.weight.shape), (48, 48))
+                self.assertFalse(any(q.requires_grad for q in proj.parameters()))
+        # already multi-head: nothing to do, and the second call says so
+        self.assertEqual(fr.expand_kv_heads(model), 0)
+
+
 class SynthTest(unittest.TestCase):
     def test_a_named_shape_is_one_reproducible_checkpoint(self):
         # F1 (#129): the dec_wide column needs a checkpoint every stack loads.

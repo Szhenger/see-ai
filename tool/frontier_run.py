@@ -115,6 +115,215 @@ def records_digest(records):
     return hashlib.sha256(records.astype("<i4").tobytes()).hexdigest()[:16]
 
 
+def expand_kv_heads(model):
+    """Grouped-query attention -> full multi-head, in place: each key/value
+    head's rows are repeated once per query head it serves, as
+    export_model.py's --hf import does (SeeAI has no grouped attention), so
+    an adapter on k_proj / v_proj is hidden -> hidden here as it is there.
+    The function computed is unchanged. Returns the number of projections
+    replaced (0 for a model that is already multi-head)."""
+    import torch
+    import torch.nn as nn
+    replaced = 0
+    for layer in model.model.layers:
+        attn = layer.self_attn
+        groups = int(getattr(attn, "num_key_value_groups", 1))
+        if groups == 1:
+            continue
+        d = attn.head_dim
+        for name in ("k_proj", "v_proj"):
+            old = getattr(attn, name)
+            heads = old.out_features // d
+            wide = nn.Linear(old.in_features, heads * groups * d,
+                             bias=old.bias is not None,
+                             device=old.weight.device, dtype=old.weight.dtype)
+            with torch.no_grad():
+                wide.weight.copy_(
+                    old.weight.view(heads, d, old.in_features)
+                    .repeat_interleave(groups, dim=0)
+                    .reshape(heads * groups * d, old.in_features))
+                if old.bias is not None:
+                    wide.bias.copy_(old.bias.view(heads, d)
+                                    .repeat_interleave(groups, dim=0).reshape(-1))
+            for prm in wide.parameters():
+                prm.requires_grad_(False)
+            setattr(attn, name, wide)
+            replaced += 1
+        attn.num_key_value_groups = 1
+    return replaced
+
+
+def seeml_order(n, seed):
+    """Record indices in the order SeeAI's feeder serves `n` training
+    records under --seed: frontier_exec.py's port of the C++ shuffle (a fresh
+    Fisher-Yates permutation per epoch from one splitmix64 stream), not a
+    second copy of it. An endless generator."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import frontier_exec as fe
+
+    feeder = fe.Corpus.__new__(fe.Corpus)  # the shuffle alone: no file behind it
+    feeder.num_samples, feeder.cursor, feeder.order = n, 0, None
+    feeder.enable_shuffle(seed)
+    while True:
+        yield feeder._next()
+
+
+# The compiler's adapter order within a decoder block, and the head last
+# (compiler/analysis/algebra/lora_grafter.cc grafts in this order; the
+# compile report's `adapters` list shows it).
+SEEML_ADAPTER_ORDER = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj",
+                       "up_proj", "down_proj")
+
+
+def seeml_adapter_index(layer, name, layers):
+    """The compiler's index of one adapter: block by block in
+    SEEML_ADAPTER_ORDER, then the head (name 'lm_head')."""
+    if name == "lm_head":
+        return layers * len(SEEML_ADAPTER_ORDER)
+    return layer * len(SEEML_ADAPTER_ORDER) + SEEML_ADAPTER_ORDER.index(name)
+
+
+def seeml_b_columns(np, name, b, head_dim, to_seeml):
+    """An adapter's B [r, m] between this harness's column order and
+    SeeAI's. They differ for q_proj and k_proj alone: export_model.py --hf
+    stores those projections' output features in the rotary table's
+    interleaved order within each head (_rope_interleave_order: SeeAI
+    column j of a head is the checkpoint's column order[j]). Every other
+    adapter, and every A, is the same in both."""
+    if name not in ("q_proj", "k_proj"):
+        return b
+    d = head_dim
+    order = np.empty(d, dtype=np.int64)
+    order[0::2] = np.arange(d // 2)
+    order[1::2] = np.arange(d // 2) + d // 2
+    heads = b.shape[1] // d
+    cols = (np.arange(heads)[:, None] * d + order[None, :]).reshape(-1)
+    out = np.empty_like(b)
+    if to_seeml:
+        out[:, :] = b[:, cols]
+    else:
+        out[:, cols] = b
+    return out
+
+
+def seeml_lora_a(np, seed, index, k, r):
+    """float32 [k, r]: the start values the compiler gives adapter `index`'s
+    A under --lora-seed `seed` — SeedPersistentImage's rule
+    (compiler/backend/assembly/plan_assembly.cc): element j is Box-Muller
+    over two splitmix64 draws from the counter (seed + index) + GOLDEN *
+    (2 j + 1), times 1/sqrt(k) in f32. numpy's log and cos may differ from
+    the C library's in the last bit of the double; the f32 result then
+    differs in its last bit at most, on a small share of elements."""
+    golden = np.uint64(0x9E3779B97F4A7C15)
+
+    def mix(z):
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        return z ^ (z >> np.uint64(31))
+
+    with np.errstate(over="ignore"):
+        j = np.arange(k * r, dtype=np.uint64)
+        s = np.uint64((seed + index) & 0xFFFFFFFFFFFFFFFF) \
+            + golden * (np.uint64(2) * j + np.uint64(1))
+        z1 = mix(s + golden)
+        z2 = mix(s + golden + golden)
+    u1 = ((z1 >> np.uint64(11)).astype(np.float64) + 1.0) * 2.0 ** -53
+    u2 = (z2 >> np.uint64(11)).astype(np.float64) * 2.0 ** -53
+    normal = (np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * np.pi * u2))
+    std = np.float32(1.0) / np.sqrt(np.float32(k))
+    return (normal.astype(np.float32) * std).reshape(k, r)
+
+
+def read_seeml_adapters(np, package, checkpoint, lora_seed):
+    """(step, [(A [k, r], B [r, m]) per adapter, the compiler's order]) from a
+    SeeAI checkpoint (SEKP) of the plan in `package` (an emitted package
+    directory: update_plan.seeu and report.json).
+
+    The persistent segment begins with the adapters in grafting order, each
+    A then B, and the checkpoint's payload is that segment. Nothing in the
+    plan names the tensors, so the layout is not trusted: against the
+    plan's own start image every A must be the compiler's draw for
+    `lora_seed` and every B zero, or the read is refused. A checkpoint of
+    another plan, or of another size, is refused by its header."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import frontier_exec as fe
+    from seeml import formats
+
+    def refuse(why):
+        raise SystemExit(f"frontier_run: {checkpoint}: {why}")
+
+    with open(os.path.join(package, "report.json"), encoding="utf-8") as f:
+        adapters = json.load(f)["adapters"]
+    with open(os.path.join(package, "update_plan.seeu"), "rb") as f:
+        plan = fe.Plan(f.read(), os.path.join(package, "update_plan.seeu"))
+    start = plan.blob[plan.persist_init_offset:
+                      plan.persist_init_offset + plan.persist_init_size]
+    with open(checkpoint, "rb") as f:
+        head = f.read(formats.SEKP_HEADER_BYTES)
+        if len(head) < formats.SEKP_HEADER_BYTES:
+            refuse("truncated (no SEKP header)")
+        magic, version, plan_hash, step, size, _ = formats.CKPT_HEADER.unpack_from(head)
+        if magic != formats.SEKP_MAGIC:
+            refuse("not a SeeAI checkpoint")
+        if not formats.SEKP_OLDEST_READABLE <= version <= formats.SEKP_VERSION:
+            refuse(f"checkpoint version {version} is not readable")
+        if plan_hash != plan.plan_hash:
+            refuse("is another plan's checkpoint")
+        if size != plan.persistent_size:
+            refuse("persistent size differs from the plan's")
+        need = sum(4 * a["rank"] * (a["k"] + a["m"]) for a in adapters)
+        if need > size:
+            refuse("the report's adapters do not fit the persistent segment")
+        payload = f.read(need)
+    if len(payload) < need:
+        refuse("truncated payload")
+    out, off = [], 0
+    for index, a in enumerate(adapters):
+        k, m, r = a["k"], a["m"], a["rank"]
+        na, nb = 4 * k * r, 4 * r * m
+        want = seeml_lora_a(np, lora_seed, index, k, r).reshape(-1)
+        got = np.frombuffer(start, "<f4", k * r, off)
+        # numpy's log / cos may round one f32 bit differently on a few
+        if (got != want).mean() > 0.01 or np.abs(got - want).max() > 1e-6:
+            refuse(f"adapter {index} ({a['weight']}): the plan's start image "
+                   f"is not --lora-seed {lora_seed}'s A at the expected offset")
+        if np.frombuffer(start, "<f4", r * m, off + na).any():
+            refuse(f"adapter {index} ({a['weight']}): B does not start at zero "
+                   "at the expected offset")
+        out.append((np.frombuffer(payload, "<f4", k * r, off).reshape(k, r).copy(),
+                    np.frombuffer(payload, "<f4", r * m, off + na).reshape(r, m).copy()))
+        off += na + nb
+    return int(step), out
+
+
+def torch_order(n, seed, batch):
+    """The harness's own order: a torch.randperm per epoch, the tail that
+    does not fill a batch dropped. An endless generator of record indices."""
+    import torch
+    gen = torch.Generator().manual_seed(seed)
+    while True:
+        perm = torch.randperm(n, generator=gen).numpy()
+        for i in range(0, n - batch + 1, batch):
+            yield from (int(j) for j in perm[i:i + batch])
+
+
+def parse_eval_at(text, steps):
+    """'100,200' -> [100, 200]: strictly inside (0, steps), ascending."""
+    if not text:
+        return []
+    try:
+        at = sorted({int(t) for t in text.split(",") if t.strip()})
+    except ValueError:
+        raise SystemExit(f"frontier_run: --eval-at '{text}' is not a list of steps")
+    if any(a <= 0 or a >= steps for a in at):
+        raise SystemExit(f"frontier_run: --eval-at steps must lie in (0, {steps})")
+    return at
+
+
 def energy_meter():
     """The SoC energy meter (tool/seeml/energy.py, F6 #134): IOReport's
     counters without root on macOS; unavailable, with the reason, elsewhere.
@@ -338,12 +547,28 @@ def cmd_torch(args):
     from transformers import AutoModelForCausalLM
 
     class LoRALinear(nn.Module):
-        def __init__(self, base, r, scale, gen):
+        def __init__(self, base, r, scale, gen, index=None, name="", head_dim=0):
             super().__init__()
             self.base, self.scale = base, scale
             k, m = base.in_features, base.out_features
-            self.A = nn.Parameter(torch.randn(k, r, generator=gen) / math.sqrt(k))
-            self.B = nn.Parameter(torch.zeros(r, m))
+            b = torch.zeros(r, m)
+            if state is not None:  # --seeml-checkpoint: SeeAI's A and B
+                a_np, b_np = state[index]
+                if a_np.shape != (k, r) or b_np.shape != (r, m):
+                    raise SystemExit(
+                        f"frontier_run: adapter {index}: the checkpoint holds "
+                        f"{a_np.shape} / {b_np.shape}, this model needs "
+                        f"{(k, r)} / {(r, m)} (--expand-kv-heads?)")
+                b_np = seeml_b_columns(np, name, b_np, head_dim, to_seeml=False)
+                a, b = torch.from_numpy(a_np), torch.from_numpy(b_np)
+            elif index is None:
+                a = torch.randn(k, r, generator=gen) / math.sqrt(k)
+            else:  # --lora-init seeml: the compiler's draw for this adapter
+                a = torch.from_numpy(seeml_lora_a(np, args.lora_seed, index, k, r))
+            # f32 adapters over an f32 or bf16 base; f64 only when scoring
+            wide = torch.float64 if base.weight.dtype == torch.float64 else torch.float32
+            self.A = nn.Parameter(a.to(wide))
+            self.B = nn.Parameter(b.to(wide))
 
         def forward(self, x):
             y = self.base(x)
@@ -352,23 +577,41 @@ def cmd_torch(args):
     threads = int(os.environ.get("SEEML_THREADS", args.threads))
     torch.set_num_threads(threads)
     torch.manual_seed(args.seed)
-    dtype = torch.float32 if args.dtype == "f32" else torch.bfloat16
+    dtype = {"f32": torch.float32, "bf16": torch.bfloat16,
+             "f64": torch.float64}[args.dtype]
+    if args.dtype == "f64" and args.device != "cpu":
+        raise SystemExit("frontier_run: --dtype f64 runs on --device cpu only")
+    loss_dtype = torch.float64 if args.dtype == "f64" else torch.float32
+    state, start_step = None, 0
+    if args.seeml_checkpoint:
+        if not args.seeml_package:
+            raise SystemExit("frontier_run: --seeml-checkpoint needs --seeml-package")
+        start_step, state = read_seeml_adapters(
+            np, args.seeml_package, args.seeml_checkpoint, args.lora_seed)
     t0 = time.perf_counter()
     model = AutoModelForCausalLM.from_pretrained(args.model_dir, torch_dtype=dtype,
                                                  attn_implementation="sdpa")
     model.config.use_cache = False
     for prm in model.parameters():
         prm.requires_grad_(False)
+    expanded = expand_kv_heads(model) if args.expand_kv_heads else 0
     gen = torch.Generator().manual_seed(args.lora_seed)
     scale = lora_scale(args)
     adapters = 0
-    for layer in model.model.layers:
+    twin = args.lora_init == "seeml" or state is not None
+    n_layers = len(model.model.layers)
+    for li, layer in enumerate(model.model.layers):
         for parent in (layer.self_attn, layer.mlp):
             for name, mod in list(parent.named_children()):
                 if name in TARGETS and isinstance(mod, nn.Linear):
-                    setattr(parent, name, LoRALinear(mod, args.rank, scale, gen))
+                    index = seeml_adapter_index(li, name, n_layers) if twin else None
+                    setattr(parent, name, LoRALinear(
+                        mod, args.rank, scale, gen, index, name,
+                        layer.self_attn.head_dim))
                     adapters += 1
-    model.lm_head = LoRALinear(model.lm_head, args.rank, scale, gen)  # rule 2
+    model.lm_head = LoRALinear(  # rule 2
+        model.lm_head, args.rank, scale, gen,
+        seeml_adapter_index(0, "lm_head", n_layers) if twin else None)
     adapters += 1
     model.to(args.device).train()
     params = [q for q in model.parameters() if q.requires_grad]
@@ -392,7 +635,7 @@ def cmd_torch(args):
         for i in range(0, len(val_rec), args.batch):
             rec = torch.from_numpy(val_rec[i:i + args.batch]).to(args.device)
             x, y = rec[:, :-1], rec[:, 1:]
-            logits = eager(input_ids=x, use_cache=False).logits.float()
+            logits = eager(input_ids=x, use_cache=False).logits.to(loss_dtype)
             loss += F.cross_entropy(logits.reshape(-1, logits.shape[-1]),
                                     y.reshape(-1), reduction="sum").item()
             correct += (logits.argmax(-1) == y).sum().item()
@@ -400,22 +643,47 @@ def cmd_torch(args):
         eager.train()
         return loss / tot, correct / tot
 
-    val0 = evaluate()
-    sgen = torch.Generator().manual_seed(args.seed)
-    perm, cursor = torch.randperm(len(train_rec), generator=sgen).numpy(), 0
+    nan = (float("nan"), float("nan"))
+    val0 = nan if args.skip_eval else evaluate()
+    eval_at = parse_eval_at(args.eval_at, args.steps)
+    val_curve = {}
+    order = (seeml_order(len(train_rec), args.seed) if args.order == "seeml"
+             else torch_order(len(train_rec), args.seed, args.batch))
+    # From a checkpoint the run sees the batches the SeeAI run sees next: the
+    # first loss here is SeeAI's step start_step + 1. Only the adapters come
+    # across (not the optimizer's moments), so that first loss is the
+    # comparison; later steps are a restart of AdamW.
+    for _ in range(start_step * args.batch):
+        next(order)
+    dump_at = parse_eval_at(args.dump_adapters_at, args.steps + 1)
+    if dump_at and not args.dump_dir:
+        raise SystemExit("frontier_run: --dump-adapters-at needs --dump-dir")
+
+    def dump(step):  # every adapter's A and B, in SeeAI's order and layout
+        os.makedirs(args.dump_dir, exist_ok=True)
+        mods = [(name, getattr(parent, name), layer.self_attn.head_dim)
+                for layer in model.model.layers
+                for parent in (layer.self_attn, layer.mlp)
+                for name, _ in parent.named_children() if name in TARGETS]
+        mods.append(("lm_head", model.lm_head, 0))
+        arrays = {}
+        for i, (name, mod, d) in enumerate(mods):
+            arrays[f"A{i}"] = mod.A.detach().float().cpu().numpy()
+            arrays[f"B{i}"] = seeml_b_columns(
+                np, name, mod.B.detach().float().cpu().numpy(), d, to_seeml=True)
+        np.savez(os.path.join(args.dump_dir, f"adapters_{step}.npz"), **arrays)
     curve, wall, fwd, bwd, optt = [], [], [], [], []
     peak_dev = 0
     meter = energy_meter().start()  # the training loop alone (F6 #134)
-    for _ in range(args.steps):
-        if cursor + args.batch > len(train_rec):
-            perm, cursor = torch.randperm(len(train_rec), generator=sgen).numpy(), 0
-        rec = torch.from_numpy(train_rec[perm[cursor:cursor + args.batch]]).to(args.device)
-        cursor += args.batch
+    for step in range(1, args.steps + 1):
+        ids = [next(order) for _ in range(args.batch)]
+        rec = torch.from_numpy(train_rec[ids]).to(args.device)
         x, y = rec[:, :-1], rec[:, 1:]
         sync()
         t0 = time.perf_counter()
         logits = run_model(input_ids=x, use_cache=False).logits
-        loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]).float(), y.reshape(-1))
+        loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]).to(loss_dtype),
+                               y.reshape(-1))
         sync()
         t1 = time.perf_counter()
         loss.backward()
@@ -432,14 +700,18 @@ def cmd_torch(args):
         optt.append(t3 - t2)
         if args.device == "mps":
             peak_dev = max(peak_dev, torch.mps.driver_allocated_memory())
+        if step in eval_at:  # outside the step's clock; inside the meter's
+            val_curve[str(step)] = evaluate()[0]
+        if step in dump_at:
+            dump(step)
     energy = meter.stop()
-    val1 = evaluate()
-    w = args.warmup
+    val1 = nan if args.skip_eval else evaluate()
+    w = min(args.warmup, args.steps - 1)
     step_s = statistics.median(wall[w:])
     tokens = args.batch * args.seq_len
     report = row(
         "torch.compile" if args.compile else "torch eager", args.device,
-        "f32" if args.dtype == "f32" else "bf16 base, f32 adapters",
+        {"f32": "f32", "f64": "f64", "bf16": "bf16 base, f32 adapters"}[args.dtype],
         model_dir=args.model_dir, torch=torch.__version__, compile=bool(args.compile),
         threads=threads, records_digest=records_digest(records),
         records={"total": len(records), "train": len(train_rec), "val": len(val_rec)},
@@ -448,7 +720,12 @@ def cmd_torch(args):
                     bias_correction=True, schedule="const", clip=0, batch_records=args.batch,
                     seq_len=args.seq_len, tokens_per_step=tokens, steps=args.steps,
                     targets=list(TARGETS) + ["lm_head"], lora_seed=args.lora_seed,
-                    shuffle_seed=args.seed),
+                    shuffle_seed=args.seed, order=args.order,
+                    lora_init=args.lora_init, start_step=start_step,
+                    seeml_checkpoint=args.seeml_checkpoint or None,
+                    expand_kv_heads=bool(args.expand_kv_heads),
+                    kv_projections_expanded=expanded),
+        val_curve=val_curve,
         adapters=adapters, adapter_params=sum(q.numel() for q in params),
         load_s=load_s, warmup_steps=w, warmup_s=sum(wall[:w]), first_step_s=wall[0],
         step_ms=step_s * 1000, step_ms_min=min(wall[w:]) * 1000,
@@ -872,10 +1149,41 @@ def build_parser():
     t.add_argument("--device", default="cpu", choices=("cpu", "mps"))
     t.add_argument("--compile", type=int, default=1)
     t.add_argument("--compile-mode", default="default")
-    t.add_argument("--dtype", default="f32", choices=("f32", "bf16"))
+    t.add_argument("--dtype", default="f32", choices=("f32", "bf16", "f64"),
+                   help="f64 (cpu only) is the reference arithmetic for "
+                        "scoring a state, not a benchmark row")
     t.add_argument("--warmup", type=int, default=5)
     t.add_argument("--threads", type=int, default=os.cpu_count() or 1)
     t.add_argument("--lora-seed", type=int, default=42)
+    t.add_argument("--expand-kv-heads", action="store_true",
+                   help="repeat grouped key/value heads to full multi-head "
+                        "before the adapters attach, as SeeAI's importer does: "
+                        "the same k/v adapter shapes as a SeeAI row")
+    t.add_argument("--lora-init", default="torch", choices=("torch", "seeml"),
+                   help="adapter start values: this harness's own draw, or the "
+                        "ones seeml-update-compile --lora-seed gives each adapter "
+                        "(with --order seeml and --expand-kv-heads: a twin of "
+                        "the SeeAI run, to compare loss curves step by step)")
+    t.add_argument("--skip-eval", action="store_true",
+                   help="no validation pass before or after (the report's "
+                        "val_loss is NaN): for scoring a state's next batch")
+    t.add_argument("--seeml-checkpoint", default="",
+                   help="start from the adapters a SeeAI checkpoint holds (with "
+                        "--seeml-package and the plan's --lora-seed); with "
+                        "--order seeml the first loss is SeeAI's next step's, "
+                        "from SeeAI's own parameters")
+    t.add_argument("--seeml-package", default="",
+                   help="the emitted package the checkpoint belongs to")
+    t.add_argument("--dump-adapters-at", default="",
+                   help="comma-separated steps after which to write every "
+                        "adapter's A and B to --dump-dir/adapters_<step>.npz")
+    t.add_argument("--dump-dir", default="")
+    t.add_argument("--eval-at", default="",
+                   help="comma-separated steps to also evaluate at, in the one "
+                        "run (report: val_curve); the trajectory is unchanged")
+    t.add_argument("--order", default="torch", choices=("torch", "seeml"),
+                   help="batch order: this harness's own, or the one SeeAI's "
+                        "feeder serves under the same --seed")
     t.set_defaults(fn=cmd_torch)
 
     m = sub.add_parser("mlx")
