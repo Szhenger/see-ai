@@ -205,6 +205,100 @@ class TwinOptionsTest(unittest.TestCase):
         self.assertEqual(fr.seeml_adapter_index(1, "k_proj", 24), 8)
         self.assertEqual(fr.seeml_adapter_index(0, "lm_head", 24), 168)
 
+    def test_a_seeml_checkpoints_adapters_are_read_and_a_wrong_one_refused(self):
+        # read_seeml_adapters: the persistent segment begins with the
+        # adapters in order, A then B, and a checkpoint's payload is that
+        # segment. A plan and its checkpoint are assembled here by hand (no
+        # C++ tools): two adapters, optimizer state after them.
+        if np is None:
+            self.skipTest("needs numpy (tier 1)")
+        from frontier_exec_test import assemble
+        from seeml import formats
+        shapes = [{"weight": "l0.wq", "k": 6, "m": 5, "rank": 2},
+                  {"weight": "w_head", "k": 6, "m": 9, "rank": 2}]
+        seed = 11
+        a = [fr.seeml_lora_a(np, seed, i, d["k"], d["rank"])
+             for i, d in enumerate(shapes)]
+        b0 = [np.zeros((d["rank"], d["m"]), "<f4") for d in shapes]
+        tail = np.arange(7, dtype="<f4").tobytes()  # moments, counters, ...
+
+        def segment(bs):
+            return b"".join(x.astype("<f4").tobytes()
+                            for pair in zip(a, bs) for x in pair) + tail
+
+        start = segment(b0)
+        trained_a = [x + 0.5 for x in a]
+        trained_b = [np.full_like(x, i + 1.25) for i, x in enumerate(b0)]
+        trained = b"".join(x.astype("<f4").tobytes() for pair in
+                           zip(trained_a, trained_b) for x in pair) + tail
+
+        def checkpoint(path, payload, step=66, plan_hash=0, magic=formats.SEKP_MAGIC):
+            head = formats.CKPT_HEADER.pack(magic, formats.SEKP_VERSION, plan_hash,
+                                            step, len(start), 0)
+            with open(path, "wb") as f:
+                f.write(head.ljust(formats.SEKP_HEADER_BYTES, b"\0") + payload)
+
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "update_plan.seeu"), "wb") as f:
+                f.write(assemble(len(start) + 64, persistent=start))
+            with open(os.path.join(d, "report.json"), "w") as f:
+                json.dump({"adapters": shapes}, f)
+            ck = os.path.join(d, "c.sekp")
+            checkpoint(ck, trained)
+            step, got = fr.read_seeml_adapters(np, d, ck, seed)
+            self.assertEqual(step, 66)
+            self.assertEqual(len(got), 2)
+            for (ga, gb), wa, wb, shape in zip(got, trained_a, trained_b, shapes):
+                self.assertEqual(ga.shape, (shape["k"], shape["rank"]))
+                self.assertEqual(gb.shape, (shape["rank"], shape["m"]))
+                self.assertTrue(np.array_equal(ga, wa.astype("<f4")))
+                self.assertTrue(np.array_equal(gb, wb))
+
+            def refused(**over):
+                bad = os.path.join(d, "bad.sekp")
+                payload = over.pop("payload", trained)
+                checkpoint(bad, payload, **over)
+                with self.assertRaises(SystemExit) as e:
+                    fr.read_seeml_adapters(np, d, bad, over.pop("seed", seed))
+                return str(e.exception)
+
+            self.assertIn("not a SeeAI checkpoint", refused(magic=1))
+            self.assertIn("another plan", refused(plan_hash=7))
+            self.assertIn("truncated payload", refused(payload=trained[:40]))
+            # the layout is checked against the plan's own start image: the
+            # wrong --lora-seed means the A at offset 0 is not this draw's
+            with self.assertRaises(SystemExit) as e:
+                fr.read_seeml_adapters(np, d, ck, seed + 100)
+            self.assertIn("start image", str(e.exception))
+            # ... and a report whose shapes put B where A's values are
+            with open(os.path.join(d, "report.json"), "w") as f:
+                json.dump({"adapters": [dict(shapes[0], k=5, m=6), shapes[1]]}, f)
+            with self.assertRaises(SystemExit):
+                fr.read_seeml_adapters(np, d, ck, seed)
+
+    def test_q_and_k_adapters_change_column_order_between_the_stacks(self):
+        # SeeAI stores q_proj / k_proj output features in the rotary
+        # table's interleaved order within a head (export_model.py's
+        # _rope_interleave_order). Reading a checkpoint without this put
+        # l10.wq 98 % away from its twin and the next batch's f64 loss 8e-3
+        # off (2026-12-01); with it, 1e-5.
+        if np is None:
+            self.skipTest("needs numpy (tier 1)")
+        import export_model as em
+        d, heads = 8, 2
+        b = np.arange(3 * heads * d, dtype=np.float32).reshape(3, heads * d)
+        order = em._rope_interleave_order(d)
+        for name in ("q_proj", "k_proj"):
+            s_layout = fr.seeml_b_columns(np, name, b, d, to_seeml=True)
+            for h in range(heads):  # SeeAI column j of a head is HF column order[j]
+                self.assertTrue(np.array_equal(
+                    s_layout[:, h * d:(h + 1) * d], b[:, h * d + order]))
+            self.assertTrue(np.array_equal(
+                fr.seeml_b_columns(np, name, s_layout, d, to_seeml=False), b))
+        for name in ("v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
+                     "lm_head"):
+            self.assertIs(fr.seeml_b_columns(np, name, b, d, to_seeml=True), b)
+
     def test_eval_at_is_strict(self):
         self.assertEqual(fr.parse_eval_at("", 300), [])
         self.assertEqual(fr.parse_eval_at("200,100,100", 300), [100, 200])

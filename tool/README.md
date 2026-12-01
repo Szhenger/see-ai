@@ -149,6 +149,15 @@ against two compiled plans' images). The three together are a **twin** of
 a SeeAI run — same batches, same adapter shapes, same start — whose
 per-step training loss can be laid beside the runner's `--loss-log`: the
 two agree until arithmetic, not setup, separates them.
+Where the twins part, `--seeml-checkpoint FILE --seeml-package DIR` starts
+the row from the adapters a SeeAI checkpoint holds (the layout is checked
+against the plan's own start image and refused on any mismatch; q and k
+adapters change column order between the stacks, `seeml_b_columns`), so
+with `--order seeml` its first loss is SeeAI's next step's from SeeAI's own
+parameters; `--dtype f64 --device cpu --skip-eval --steps 1` scores that
+batch in reference arithmetic, and `--dump-adapters-at` writes this row's
+own adapters at chosen steps in SeeAI's layout, to compare the two states
+directly.
 Tier 2 for the framework rows and `synth`; `seeml` and `check` are
 standard library.
 
