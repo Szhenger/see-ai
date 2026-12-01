@@ -149,6 +149,86 @@ class RecordsTest(unittest.TestCase):
             self.assertIn("8 records of 4 ids (7 train, 1 held out)", out.getvalue())
 
 
+class TwinOptionsTest(unittest.TestCase):
+    """The torch row's options for holding a SeeAI row to the same
+    parametrization and batch order (2026-12-01): on Qwen2.5-0.5B a 0.039-nat
+    gap over three batch orders did not replicate over five more, and neither
+    question it left — do SeeAI's larger k/v adapters matter, does the order —
+    could be run without them."""
+
+    def test_the_seeml_order_is_the_oracles_feeder(self):
+        sys.path.insert(0, os.path.join(REPO, "tool"))
+        import frontier_exec as fe
+        for n, seed in ((7, 0), (53, 7), (53, 43)):
+            feeder = fe.Corpus.__new__(fe.Corpus)
+            feeder.num_samples, feeder.cursor, feeder.order = n, 0, None
+            feeder.enable_shuffle(seed)
+            want = [feeder._next() for _ in range(3 * n + 2)]
+            order = fr.seeml_order(n, seed)
+            got = [next(order) for _ in range(3 * n + 2)]
+            self.assertEqual(got, want)
+            # an epoch is a permutation, and the next one is another
+            self.assertEqual(sorted(got[:n]), list(range(n)))
+            self.assertEqual(sorted(got[n:2 * n]), list(range(n)))
+        a, b = fr.seeml_order(53, 7), fr.seeml_order(53, 43)
+        self.assertNotEqual([next(a) for _ in range(53)],
+                            [next(b) for _ in range(53)])
+
+    def test_eval_at_is_strict(self):
+        self.assertEqual(fr.parse_eval_at("", 300), [])
+        self.assertEqual(fr.parse_eval_at("200,100,100", 300), [100, 200])
+        for bad in ("0", "300", "100,400", "x"):
+            with self.assertRaises(SystemExit):
+                fr.parse_eval_at(bad, 300)
+
+    def test_the_torch_order_is_the_rule_it_replaced(self):
+        # The loop this generator replaced: a randperm per epoch, reshuffled
+        # when the next batch would not fit. Existing reports stay comparable.
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("needs torch (tier 2)")
+        n, batch, seed = 23, 4, 7
+        gen = torch.Generator().manual_seed(seed)
+        perm, cursor, want = torch.randperm(n, generator=gen).numpy(), 0, []
+        for _ in range(17):
+            if cursor + batch > n:
+                perm, cursor = torch.randperm(n, generator=gen).numpy(), 0
+            want.extend(int(j) for j in perm[cursor:cursor + batch])
+            cursor += batch
+        order = fr.torch_order(n, seed, batch)
+        self.assertEqual([next(order) for _ in range(17 * batch)], want)
+
+    def test_expanding_grouped_heads_changes_shapes_not_the_function(self):
+        try:
+            import torch
+            from transformers import LlamaConfig, LlamaForCausalLM
+        except ImportError:
+            self.skipTest("needs torch and transformers (tier 2)")
+        torch.manual_seed(0)
+        config = LlamaConfig(
+            vocab_size=64, hidden_size=48, intermediate_size=96,
+            num_hidden_layers=2, num_attention_heads=6, num_key_value_heads=2,
+            max_position_embeddings=32, attention_bias=True,
+            bos_token_id=None, eos_token_id=None, pad_token_id=None)
+        model = LlamaForCausalLM(config).to(torch.float64).eval()
+        ids = torch.randint(0, 64, (2, 11))
+        with torch.no_grad():
+            before = model(input_ids=ids, use_cache=False).logits
+        self.assertEqual(fr.expand_kv_heads(model), 4)  # k and v, two layers
+        with torch.no_grad():
+            after = model(input_ids=ids, use_cache=False).logits
+        self.assertLess((after - before).abs().max().item(), 1e-12)
+        for layer in model.model.layers:
+            attn = layer.self_attn
+            self.assertEqual(attn.num_key_value_groups, 1)
+            for proj in (attn.k_proj, attn.v_proj):
+                self.assertEqual(tuple(proj.weight.shape), (48, 48))
+                self.assertFalse(any(q.requires_grad for q in proj.parameters()))
+        # already multi-head: nothing to do, and the second call says so
+        self.assertEqual(fr.expand_kv_heads(model), 0)
+
+
 class SynthTest(unittest.TestCase):
     def test_a_named_shape_is_one_reproducible_checkpoint(self):
         # F1 (#129): the dec_wide column needs a checkpoint every stack loads.

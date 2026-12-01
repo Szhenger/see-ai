@@ -132,6 +132,20 @@ shape that exists only as a SeeAI fixture needs (F1's `dec_wide` column):
 a seeded random-init Llama at the shape, the head tied, and a byte-level
 BPE tokenizer of exactly its vocabulary trained on TEXT, so SeeAI
 (`export_model.py --hf`) and the frameworks load the same files.
+The `torch` row has three options for holding it to a SeeAI row more
+closely than the parity rules require (2026-12-01, all off by default):
+`--expand-kv-heads` repeats grouped key/value heads to full multi-head
+before the adapters attach, as the `--hf` importer does, so the k/v adapters
+and the adapter parameter count are SeeAI's (the function computed is
+unchanged); `--order seeml` serves the batches in the order SeeAI's feeder
+serves them under the same `--seed` (the shuffle is `frontier_exec.py`'s
+port, not a second copy — the first training loss then matches the
+runner's `step 1` line); and `--eval-at 100,200` evaluates at those steps
+inside the one run (`val_curve` in the report), where three runs of
+different lengths were needed before. The adapter start values are the one
+thing still not shared: both stacks draw them from N(0, 1/sqrt(k)) by seed
+(`--lora-seed` here, `seeml-update-compile --lora-seed` there), from
+different generators.
 Tier 2 for the framework rows and `synth`; `seeml` and `check` are
 standard library.
 

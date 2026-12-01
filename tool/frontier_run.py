@@ -115,6 +115,85 @@ def records_digest(records):
     return hashlib.sha256(records.astype("<i4").tobytes()).hexdigest()[:16]
 
 
+def expand_kv_heads(model):
+    """Grouped-query attention -> full multi-head, in place: each key/value
+    head's rows are repeated once per query head it serves, as
+    export_model.py's --hf import does (SeeAI has no grouped attention), so
+    an adapter on k_proj / v_proj is hidden -> hidden here as it is there.
+    The function computed is unchanged. Returns the number of projections
+    replaced (0 for a model that is already multi-head)."""
+    import torch
+    import torch.nn as nn
+    replaced = 0
+    for layer in model.model.layers:
+        attn = layer.self_attn
+        groups = int(getattr(attn, "num_key_value_groups", 1))
+        if groups == 1:
+            continue
+        d = attn.head_dim
+        for name in ("k_proj", "v_proj"):
+            old = getattr(attn, name)
+            heads = old.out_features // d
+            wide = nn.Linear(old.in_features, heads * groups * d,
+                             bias=old.bias is not None,
+                             device=old.weight.device, dtype=old.weight.dtype)
+            with torch.no_grad():
+                wide.weight.copy_(
+                    old.weight.view(heads, d, old.in_features)
+                    .repeat_interleave(groups, dim=0)
+                    .reshape(heads * groups * d, old.in_features))
+                if old.bias is not None:
+                    wide.bias.copy_(old.bias.view(heads, d)
+                                    .repeat_interleave(groups, dim=0).reshape(-1))
+            for prm in wide.parameters():
+                prm.requires_grad_(False)
+            setattr(attn, name, wide)
+            replaced += 1
+        attn.num_key_value_groups = 1
+    return replaced
+
+
+def seeml_order(n, seed):
+    """Record indices in the order SeeAI's feeder serves `n` training
+    records under --seed: frontier_exec.py's port of the C++ shuffle (a fresh
+    Fisher-Yates permutation per epoch from one splitmix64 stream), not a
+    second copy of it. An endless generator."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import frontier_exec as fe
+
+    feeder = fe.Corpus.__new__(fe.Corpus)  # the shuffle alone: no file behind it
+    feeder.num_samples, feeder.cursor, feeder.order = n, 0, None
+    feeder.enable_shuffle(seed)
+    while True:
+        yield feeder._next()
+
+
+def torch_order(n, seed, batch):
+    """The harness's own order: a torch.randperm per epoch, the tail that
+    does not fill a batch dropped. An endless generator of record indices."""
+    import torch
+    gen = torch.Generator().manual_seed(seed)
+    while True:
+        perm = torch.randperm(n, generator=gen).numpy()
+        for i in range(0, n - batch + 1, batch):
+            yield from (int(j) for j in perm[i:i + batch])
+
+
+def parse_eval_at(text, steps):
+    """'100,200' -> [100, 200]: strictly inside (0, steps), ascending."""
+    if not text:
+        return []
+    try:
+        at = sorted({int(t) for t in text.split(",") if t.strip()})
+    except ValueError:
+        raise SystemExit(f"frontier_run: --eval-at '{text}' is not a list of steps")
+    if any(a <= 0 or a >= steps for a in at):
+        raise SystemExit(f"frontier_run: --eval-at steps must lie in (0, {steps})")
+    return at
+
+
 def energy_meter():
     """The SoC energy meter (tool/seeml/energy.py, F6 #134): IOReport's
     counters without root on macOS; unavailable, with the reason, elsewhere.
@@ -359,6 +438,7 @@ def cmd_torch(args):
     model.config.use_cache = False
     for prm in model.parameters():
         prm.requires_grad_(False)
+    expanded = expand_kv_heads(model) if args.expand_kv_heads else 0
     gen = torch.Generator().manual_seed(args.lora_seed)
     scale = lora_scale(args)
     adapters = 0
@@ -401,16 +481,16 @@ def cmd_torch(args):
         return loss / tot, correct / tot
 
     val0 = evaluate()
-    sgen = torch.Generator().manual_seed(args.seed)
-    perm, cursor = torch.randperm(len(train_rec), generator=sgen).numpy(), 0
+    eval_at = parse_eval_at(args.eval_at, args.steps)
+    val_curve = {}
+    order = (seeml_order(len(train_rec), args.seed) if args.order == "seeml"
+             else torch_order(len(train_rec), args.seed, args.batch))
     curve, wall, fwd, bwd, optt = [], [], [], [], []
     peak_dev = 0
     meter = energy_meter().start()  # the training loop alone (F6 #134)
-    for _ in range(args.steps):
-        if cursor + args.batch > len(train_rec):
-            perm, cursor = torch.randperm(len(train_rec), generator=sgen).numpy(), 0
-        rec = torch.from_numpy(train_rec[perm[cursor:cursor + args.batch]]).to(args.device)
-        cursor += args.batch
+    for step in range(1, args.steps + 1):
+        ids = [next(order) for _ in range(args.batch)]
+        rec = torch.from_numpy(train_rec[ids]).to(args.device)
         x, y = rec[:, :-1], rec[:, 1:]
         sync()
         t0 = time.perf_counter()
@@ -432,6 +512,8 @@ def cmd_torch(args):
         optt.append(t3 - t2)
         if args.device == "mps":
             peak_dev = max(peak_dev, torch.mps.driver_allocated_memory())
+        if step in eval_at:  # outside the step's clock; inside the meter's
+            val_curve[str(step)] = evaluate()[0]
     energy = meter.stop()
     val1 = evaluate()
     w = args.warmup
@@ -448,7 +530,10 @@ def cmd_torch(args):
                     bias_correction=True, schedule="const", clip=0, batch_records=args.batch,
                     seq_len=args.seq_len, tokens_per_step=tokens, steps=args.steps,
                     targets=list(TARGETS) + ["lm_head"], lora_seed=args.lora_seed,
-                    shuffle_seed=args.seed),
+                    shuffle_seed=args.seed, order=args.order,
+                    expand_kv_heads=bool(args.expand_kv_heads),
+                    kv_projections_expanded=expanded),
+        val_curve=val_curve,
         adapters=adapters, adapter_params=sum(q.numel() for q in params),
         load_s=load_s, warmup_steps=w, warmup_s=sum(wall[:w]), first_step_s=wall[0],
         step_ms=step_s * 1000, step_ms_min=min(wall[w:]) * 1000,
@@ -876,6 +961,16 @@ def build_parser():
     t.add_argument("--warmup", type=int, default=5)
     t.add_argument("--threads", type=int, default=os.cpu_count() or 1)
     t.add_argument("--lora-seed", type=int, default=42)
+    t.add_argument("--expand-kv-heads", action="store_true",
+                   help="repeat grouped key/value heads to full multi-head "
+                        "before the adapters attach, as SeeAI's importer does: "
+                        "the same k/v adapter shapes as a SeeAI row")
+    t.add_argument("--eval-at", default="",
+                   help="comma-separated steps to also evaluate at, in the one "
+                        "run (report: val_curve); the trajectory is unchanged")
+    t.add_argument("--order", default="torch", choices=("torch", "seeml"),
+                   help="batch order: this harness's own, or the one SeeAI's "
+                        "feeder serves under the same --seed")
     t.set_defaults(fn=cmd_torch)
 
     m = sub.add_parser("mlx")
