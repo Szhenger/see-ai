@@ -18,15 +18,27 @@ namespace up = seeml::update;
 namespace {
 
 // Numerically stable in-place row softmax with optional temperature.
+//
+// The row's sum is accumulated in f64, in class order. In f32 a running sum
+// near 2^k drops every term below 2^(k-25), and a language-model head has
+// that tail: at 151,936 classes (Qwen2.5-0.5B) the f32 sum read 4.6e-4 low
+// on average and 8.3e-4 at worst, so every probability of the row, the loss
+// and the gradient built on them were high by that fraction — the reference
+// backend less accurate than Metal's tree sum (measured 2026-11-30). The f64
+// sum is still one row, one order: a pure function of the row, so the
+// thread-count invariance holds. The reciprocal stays an f32 divide of the
+// sum rounded to f32, so wherever the f32 accumulation was already the
+// correctly rounded sum (short rows, as in attention-sized fixtures) every
+// bit is what it was.
 void RowSoftmax(const float* logits, float* probs, size_t C, float inv_T) {
   float max_v = logits[0] * inv_T;
   for (size_t c = 1; c < C; ++c) max_v = std::fmax(max_v, logits[c] * inv_T);
-  float sum = 0.0f;
+  double sum = 0.0;
   for (size_t c = 0; c < C; ++c) {
     probs[c] = std::exp(logits[c] * inv_T - max_v);
-    sum += probs[c];
+    sum += static_cast<double>(probs[c]);
   }
-  const float inv_sum = 1.0f / sum;
+  const float inv_sum = 1.0f / static_cast<float>(sum);
   for (size_t c = 0; c < C; ++c) probs[c] *= inv_sum;
 }
 
