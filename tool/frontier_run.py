@@ -170,6 +170,49 @@ def seeml_order(n, seed):
         yield feeder._next()
 
 
+# The compiler's adapter order within a decoder block, and the head last
+# (compiler/analysis/algebra/lora_grafter.cc grafts in this order; the
+# compile report's `adapters` list shows it).
+SEEML_ADAPTER_ORDER = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj",
+                       "up_proj", "down_proj")
+
+
+def seeml_adapter_index(layer, name, layers):
+    """The compiler's index of one adapter: block by block in
+    SEEML_ADAPTER_ORDER, then the head (name 'lm_head')."""
+    if name == "lm_head":
+        return layers * len(SEEML_ADAPTER_ORDER)
+    return layer * len(SEEML_ADAPTER_ORDER) + SEEML_ADAPTER_ORDER.index(name)
+
+
+def seeml_lora_a(np, seed, index, k, r):
+    """float32 [k, r]: the start values the compiler gives adapter `index`'s
+    A under --lora-seed `seed` — SeedPersistentImage's rule
+    (compiler/backend/assembly/plan_assembly.cc): element j is Box-Muller
+    over two splitmix64 draws from the counter (seed + index) + GOLDEN *
+    (2 j + 1), times 1/sqrt(k) in f32. numpy's log and cos may differ from
+    the C library's in the last bit of the double; the f32 result then
+    differs in its last bit at most, on a small share of elements."""
+    golden = np.uint64(0x9E3779B97F4A7C15)
+
+    def mix(z):
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        return z ^ (z >> np.uint64(31))
+
+    with np.errstate(over="ignore"):
+        j = np.arange(k * r, dtype=np.uint64)
+        s = np.uint64((seed + index) & 0xFFFFFFFFFFFFFFFF) \
+            + golden * (np.uint64(2) * j + np.uint64(1))
+        z1 = mix(s + golden)
+        z2 = mix(s + golden + golden)
+    u1 = ((z1 >> np.uint64(11)).astype(np.float64) + 1.0) * 2.0 ** -53
+    u2 = (z2 >> np.uint64(11)).astype(np.float64) * 2.0 ** -53
+    normal = (np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * np.pi * u2))
+    std = np.float32(1.0) / np.sqrt(np.float32(k))
+    return (normal.astype(np.float32) * std).reshape(k, r)
+
+
 def torch_order(n, seed, batch):
     """The harness's own order: a torch.randperm per epoch, the tail that
     does not fill a batch dropped. An endless generator of record indices."""
@@ -417,11 +460,15 @@ def cmd_torch(args):
     from transformers import AutoModelForCausalLM
 
     class LoRALinear(nn.Module):
-        def __init__(self, base, r, scale, gen):
+        def __init__(self, base, r, scale, gen, index=None):
             super().__init__()
             self.base, self.scale = base, scale
             k, m = base.in_features, base.out_features
-            self.A = nn.Parameter(torch.randn(k, r, generator=gen) / math.sqrt(k))
+            if index is None:
+                a = torch.randn(k, r, generator=gen) / math.sqrt(k)
+            else:  # --lora-init seeml: the compiler's draw for this adapter
+                a = torch.from_numpy(seeml_lora_a(np, args.lora_seed, index, k, r))
+            self.A = nn.Parameter(a)
             self.B = nn.Parameter(torch.zeros(r, m))
 
         def forward(self, x):
@@ -442,13 +489,19 @@ def cmd_torch(args):
     gen = torch.Generator().manual_seed(args.lora_seed)
     scale = lora_scale(args)
     adapters = 0
-    for layer in model.model.layers:
+    twin = args.lora_init == "seeml"
+    n_layers = len(model.model.layers)
+    for li, layer in enumerate(model.model.layers):
         for parent in (layer.self_attn, layer.mlp):
             for name, mod in list(parent.named_children()):
                 if name in TARGETS and isinstance(mod, nn.Linear):
-                    setattr(parent, name, LoRALinear(mod, args.rank, scale, gen))
+                    index = seeml_adapter_index(li, name, n_layers) if twin else None
+                    setattr(parent, name,
+                            LoRALinear(mod, args.rank, scale, gen, index))
                     adapters += 1
-    model.lm_head = LoRALinear(model.lm_head, args.rank, scale, gen)  # rule 2
+    model.lm_head = LoRALinear(  # rule 2
+        model.lm_head, args.rank, scale, gen,
+        seeml_adapter_index(0, "lm_head", n_layers) if twin else None)
     adapters += 1
     model.to(args.device).train()
     params = [q for q in model.parameters() if q.requires_grad]
@@ -531,6 +584,7 @@ def cmd_torch(args):
                     seq_len=args.seq_len, tokens_per_step=tokens, steps=args.steps,
                     targets=list(TARGETS) + ["lm_head"], lora_seed=args.lora_seed,
                     shuffle_seed=args.seed, order=args.order,
+                    lora_init=args.lora_init,
                     expand_kv_heads=bool(args.expand_kv_heads),
                     kv_projections_expanded=expanded),
         val_curve=val_curve,
@@ -965,6 +1019,11 @@ def build_parser():
                    help="repeat grouped key/value heads to full multi-head "
                         "before the adapters attach, as SeeAI's importer does: "
                         "the same k/v adapter shapes as a SeeAI row")
+    t.add_argument("--lora-init", default="torch", choices=("torch", "seeml"),
+                   help="adapter start values: this harness's own draw, or the "
+                        "ones seeml-update-compile --lora-seed gives each adapter "
+                        "(with --order seeml and --expand-kv-heads: a twin of "
+                        "the SeeAI run, to compare loss curves step by step)")
     t.add_argument("--eval-at", default="",
                    help="comma-separated steps to also evaluate at, in the one "
                         "run (report: val_curve); the trajectory is unchanged")

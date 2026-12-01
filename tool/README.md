@@ -142,10 +142,13 @@ serves them under the same `--seed` (the shuffle is `frontier_exec.py`'s
 port, not a second copy — the first training loss then matches the
 runner's `step 1` line); and `--eval-at 100,200` evaluates at those steps
 inside the one run (`val_curve` in the report), where three runs of
-different lengths were needed before. The adapter start values are the one
-thing still not shared: both stacks draw them from N(0, 1/sqrt(k)) by seed
-(`--lora-seed` here, `seeml-update-compile --lora-seed` there), from
-different generators.
+different lengths were needed before. A fourth, `--lora-init seeml`,
+gives each adapter the start values `seeml-update-compile --lora-seed`
+gives it (a port of the compiler's counter-based draw, checked bit for bit
+against two compiled plans' images). The three together are a **twin** of
+a SeeAI run — same batches, same adapter shapes, same start — whose
+per-step training loss can be laid beside the runner's `--loss-log`: the
+two agree until arithmetic, not setup, separates them.
 Tier 2 for the framework rows and `synth`; `seeml` and `check` are
 standard library.
 

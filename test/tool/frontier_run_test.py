@@ -174,6 +174,37 @@ class TwinOptionsTest(unittest.TestCase):
         self.assertNotEqual([next(a) for _ in range(53)],
                             [next(b) for _ in range(53)])
 
+    def test_the_twin_start_values_are_the_compilers(self):
+        # seeml_lora_a ports SeedPersistentImage. The words below are read
+        # from a compiled Qwen2.5-0.5B plan's persistent image (--lora-seed
+        # 42; adapters l0.wq, l0.w_down and w_head: first three elements and
+        # the last); on 2026-12-01 the port matched that image and a
+        # --lora-seed 43 one on all 169 adapters, every bit.
+        if np is None:
+            self.skipTest("needs numpy (tier 1)")
+        golden = {(0, 896): (0xBC3B53E3, 0x3D422D01, 0x3B658975, 0x3D788B9F),
+                  (6, 4864): (0xBC514213, 0x3A0310DD, 0xBCBB9949, 0x3B8E5139),
+                  (168, 896): (0x3D24972C, 0xBC9EEDAD, 0xBC9182D2, 0x3CB85DF1)}
+        for (index, k), words in golden.items():
+            a = fr.seeml_lora_a(np, 42, index, k, 8)
+            self.assertEqual(a.shape, (k, 8))
+            self.assertEqual(a.dtype, np.float32)
+            flat = a.reshape(-1).view(np.uint32)
+            got = [int(flat[0]), int(flat[1]), int(flat[2]), int(flat[-1])]
+            # numpy's log / cos may round the double differently from the
+            # C library's: at most the f32's last bit.
+            for g, w in zip(got, words):
+                self.assertLessEqual(abs(g - w), 1)
+        # one adapter per seed + index: the next seed's adapter 0 is this
+        # seed's adapter 1
+        self.assertTrue(np.array_equal(fr.seeml_lora_a(np, 43, 0, 16, 2),
+                                       fr.seeml_lora_a(np, 42, 1, 16, 2)))
+        # the compiler's order: a block's seven, block by block, the head last
+        self.assertEqual(fr.seeml_adapter_index(0, "q_proj", 24), 0)
+        self.assertEqual(fr.seeml_adapter_index(0, "down_proj", 24), 6)
+        self.assertEqual(fr.seeml_adapter_index(1, "k_proj", 24), 8)
+        self.assertEqual(fr.seeml_adapter_index(0, "lm_head", 24), 168)
+
     def test_eval_at_is_strict(self):
         self.assertEqual(fr.parse_eval_at("", 300), [])
         self.assertEqual(fr.parse_eval_at("200,100,100", 300), [100, 200])
