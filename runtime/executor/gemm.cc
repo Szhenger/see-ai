@@ -343,9 +343,10 @@ template <typename BType>
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((always_inline))
 #endif
-inline void NtRow(const float* SEEML_RESTRICT a_row,
-                  const BType* SEEML_RESTRICT B, float* SEEML_RESTRICT c_row,
-                  size_t n0, size_t n1, size_t K, float alpha) {
+inline void
+NtRow(const float* SEEML_RESTRICT a_row, const BType* SEEML_RESTRICT B,
+      float* SEEML_RESTRICT c_row, size_t n0, size_t n1, size_t K,
+      float alpha) {
   size_t n = n0;
   for (; n + 4 <= n1; n += 4) {
     const BType* SEEML_RESTRICT b0 = B + (n + 0) * K;

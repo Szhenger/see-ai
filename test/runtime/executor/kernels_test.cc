@@ -882,6 +882,44 @@ TEST(Gemm, TheKTiledNtCoreIsTheUntiledCoreBitForBit) {
               want, RunAtWidth(threads, M * N, [&](float* c) { form(c, kt); }));
     }
   }
+  // The shapes above are one task each (the grid wants 2^20 products a
+  // task), so their thread loop exercises the pool, not a split. This one
+  // is several tasks — every form's tiled core must be the untiled core's
+  // bits when the work is divided among threads too.
+  {
+    const size_t M = 24, N = 40, K = 9000;
+    const std::vector<float> a = RandnVector(M * K, 51);
+    const std::vector<float> bt = RandnVector(N * K, 52);
+    const std::vector<float> ks = RandnVector(K, 53);
+    std::vector<int8_t> q8(N * K);
+    for (size_t i = 0; i < q8.size(); ++i)
+      q8[i] = static_cast<int8_t>((i * 53 + 7) % 255 - 127);
+    std::vector<uint16_t> bh(N * K);
+    for (size_t i = 0; i < bh.size(); ++i)
+      bh[i] = seeml::update::Float32ToBf16Bits(bt[i]);
+    using Run = std::function<void(float*, const k::NtKTiles&)>;
+    const Run forms[] = {[&](float* c, const k::NtKTiles& kt) {
+      k::GemmNT(a.data(), bt.data(), c, M, N, K, k::kDefaultGemmTiles, nullptr,
+                0.5f, kt);
+    }, [&](float* c, const k::NtKTiles& kt) {
+      k::GemmNTQ8(a.data(), q8.data(), c, M, N, K, 0.02f, k::kDefaultGemmTiles,
+                  nullptr, kt);
+    }, [&](float* c, const k::NtKTiles& kt) {
+      k::GemmNTQ8(a.data(), q8.data(), c, M, N, K, 99.0f, k::kDefaultGemmTiles,
+                  ks.data(), kt);
+    }, [&](float* c, const k::NtKTiles& kt) {
+      k::GemmNTBF16(a.data(), bh.data(), c, M, N, K, k::kDefaultGemmTiles, kt);
+    }};
+    for (const Run& form : forms) {
+      const std::vector<float> want =
+          RunAtWidth(1, M * N, [&](float* c) { form(c, untiled); });
+      for (const k::NtKTiles& kt :
+           {k::NtKTiles{1024, 64, 64, 0}, k::NtKTiles{256, 12, 6, 0}})
+        for (size_t threads : {size_t{1}, size_t{3}, size_t{8}})
+          EXPECT_BITWISE_EQ_F32(
+              want, RunAtWidth(threads, M * N, [&](float* c) { form(c, kt); }));
+    }
+  }
   // The defaults tile at their own threshold and leave shorter K alone;
   // a tile that is not a multiple of the lane count is not a tiling the
   // core accepts — it keeps the untiled core rather than move a term to
