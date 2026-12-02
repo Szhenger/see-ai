@@ -110,8 +110,19 @@ struct NtKTiles {
   bool operator==(const NtKTiles&) const = default;
 };
 inline constexpr NtKTiles kDefaultNtKTiles{};
-inline bool NtKTilesValid(const NtKTiles& t) {
-  return t.k > 0 && t.k % 8 == 0 && t.cols > 0 && t.rows > 0;
+// The NT cores' lane count, the unit a K tile is a whole number of (gemm.cc
+// asserts its kNtLanes is this).
+inline constexpr size_t kNtKTileUnit = 8;
+constexpr bool NtKTilesValid(const NtKTiles& t) {
+  return t.k > 0 && t.k % kNtKTileUnit == 0 && t.cols > 0 && t.rows > 0;
+}
+static_assert(NtKTilesValid(kDefaultNtKTiles),
+              "the default K tile must be a positive multiple of the NT lane "
+              "count: an invalid default silently keeps the untiled core");
+/// Whether an NT product of inner dimension K takes the K-tiled core: the
+/// one rule of every storage form.
+constexpr bool TilesNtOverK(size_t K, const NtKTiles& t) {
+  return K >= t.min_k && NtKTilesValid(t);
 }
 
 /// Whether a tile pair is one the kernels accept (the header contract).

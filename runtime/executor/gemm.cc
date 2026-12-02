@@ -63,10 +63,11 @@ namespace {
 // buffers a GEMM kernel owns are the NT forms': GemmNTQ8's per-column
 // scaled rows, a per-thread vector of at most 1 MiB, and the K-tiled core's
 // lane accumulators and its scaled-A and widened-B slabs, bounded by
-// NtKTiles — 128, 256 and 256 KiB at the defaults. Each grows once and is reused — see there.) Measured
-// on one Apple M5 core, bit-identical on every shape: 1.6-3.2x on f32
-// (30 -> 54 GFLOP/s at D=512 projections, 14 -> 46 at SmolLM's 49k-vocab
-// head) and 2.2-2.5x on int8 weights.
+// NtKTiles — 128, 256 and 256 KiB at the defaults, one set a thread for
+// all three storage forms. Each grows once and is reused — see there.)
+// Measured on one Apple M5 core, bit-identical on every shape: 1.6-3.2x on
+// f32 (30 -> 54 GFLOP/s at D=512 projections, 14 -> 46 at SmolLM's
+// 49k-vocab head) and 2.2-2.5x on int8 weights.
 inline constexpr size_t kGemmRowBlock = 4;
 // A's orientation is a template parameter, not a run-time flag: the row
 // block reads sixteen A scalars per quad, and a branch in each of them
@@ -555,6 +556,22 @@ void BlockedNT(const float* SEEML_RESTRICT A, const BType* SEEML_RESTRICT B,
 // tile at a time into a second per-thread slab: A[m, k] * k_scale[k], the
 // product the untiled path forms a row chunk at a time.
 
+static_assert(kNtKTileUnit == kNtLanes,
+              "NtKTilesValid (kernel_policy.h) admits a K tile by the lane "
+              "count: a tile that split a lane block would move its terms to "
+              "other lanes, and so change the bits");
+
+/// The K-tiled core's per-thread buffers: the lane accumulators, the
+/// scaled-A slab and the widened-B slab. One set a thread for every storage
+/// form — locals of the core's template would be a set per instantiation.
+struct NtKTileScratch {
+  std::vector<float> lanes, slab, wide;
+};
+inline NtKTileScratch& NtKTileBuffers() {
+  thread_local NtKTileScratch scratch;
+  return scratch;
+}
+
 /// One tile of (two rows, four columns): BlockedNT's paired group over the
 /// `len` columns of K the operand pointers start at (a multiple of the lane
 /// count), accumulators in and out through `p` / `q` (4 x 8 lanes).
@@ -666,23 +683,25 @@ void BlockedNTKTiled(const float* SEEML_RESTRICT A,
                      size_t m_begin, size_t m_end, size_t n_begin, size_t n_end,
                      size_t N, size_t K, float alpha, const NtKTiles& kt,
                      const float* k_scale) {
-  thread_local std::vector<float> lanes_buf;
-  thread_local std::vector<float> slab_buf;
-  thread_local std::vector<float> wide_buf;
+  NtKTileScratch& tls = NtKTileBuffers();
   constexpr bool kWiden = !std::is_same_v<BType, float>;
   const size_t k_full = K - K % kNtLanes;  // the blocks the lane loops take
   const size_t tile_k = kt.k;
-  const size_t block_cols = kt.cols;
+  // A block is at most the task's cell. NtKTilesValid admits any positive
+  // extent, and one past the cell would wrap the loop steps below: a row
+  // block of SIZE_MAX rounds to a step of zero.
+  const size_t block_cols = MinZ(kt.cols, n_end - n_begin);
   // An even row block: a row pair never straddles two blocks, though where
   // the pairs fall is a traversal too.
-  const size_t block_rows = kt.rows + (kt.rows & 1);
+  const size_t cell_rows = MinZ(kt.rows, m_end - m_begin);
+  const size_t block_rows = cell_rows + (cell_rows & 1);
   for (size_t mb = m_begin; mb < m_end; mb += block_rows) {
     const size_t rows = MinZ(block_rows, m_end - mb);
     for (size_t n0 = n_begin; n0 < n_end; n0 += block_cols) {
       const size_t cols = MinZ(block_cols, n_end - n0);
       const size_t need = rows * cols * kNtLanes;
-      if (lanes_buf.size() < need) lanes_buf.resize(need);
-      float* const lanes = lanes_buf.data();
+      if (tls.lanes.size() < need) tls.lanes.resize(need);
+      float* const lanes = tls.lanes.data();
       std::fill(lanes, lanes + need, 0.0f);
       auto lane_of = [&](size_t r, size_t c) {
         return lanes + (r * cols + c) * kNtLanes;
@@ -696,8 +715,8 @@ void BlockedNTKTiled(const float* SEEML_RESTRICT A,
         const float* a_tile = A + mb * K + k0;
         size_t a_ld = K;
         if (k_scale) {
-          if (slab_buf.size() < rows * span) slab_buf.resize(rows * span);
-          float* const slab = slab_buf.data();
+          if (tls.slab.size() < rows * span) tls.slab.resize(rows * span);
+          float* const slab = tls.slab.data();
           for (size_t r = 0; r < rows; ++r) {
             const float* SEEML_RESTRICT src = A + (mb + r) * K + k0;
             float* SEEML_RESTRICT dst = slab + r * span;
@@ -712,8 +731,8 @@ void BlockedNTKTiled(const float* SEEML_RESTRICT A,
         const float* b_tile = nullptr;
         size_t b_ld = K;
         if constexpr (kWiden) {
-          if (wide_buf.size() < cols * len) wide_buf.resize(cols * len);
-          float* const wide = wide_buf.data();
+          if (tls.wide.size() < cols * len) tls.wide.resize(cols * len);
+          float* const wide = tls.wide.data();
           for (size_t c = 0; c < cols; ++c) {
             const BType* SEEML_RESTRICT src = B + (n0 + c) * K + k0;
             float* SEEML_RESTRICT dst = wide + c * len;
@@ -757,7 +776,7 @@ template <typename BType>
 inline void NtCore(const float* A, const BType* B, float* C, size_t m0,
                    size_t m1, size_t n0, size_t n1, size_t N, size_t K,
                    float alpha, size_t tile_n, const NtKTiles& kt) {
-  if (K >= kt.min_k && NtKTilesValid(kt))
+  if (TilesNtOverK(K, kt))
     BlockedNTKTiled(A, B, C, m0, m1, n0, n1, N, K, alpha, kt, nullptr);
   else
     BlockedNT(A, B, C, m0, m1, n0, n1, N, K, alpha, tile_n);
@@ -875,10 +894,12 @@ void GemmNNQ8(const float* A, const int8_t* B, float* C, size_t M, size_t N,
 }
 
 // Per-column int8 scales in the dX GEMM (v17) sit on the reduction axis:
-// sum_k A[m, k] * q[n, k] * s[k] = sum_k (A[m, k] * s[k]) * q[n, k]. Each
-// task scales its A rows once into a per-thread buffer (bounded: a
-// vocabulary-wide K goes in row chunks) and runs the unchanged NT core on
-// them — the per-tensor path is the committed kernel, byte for byte.
+// sum_k A[m, k] * q[n, k] * s[k] = sum_k (A[m, k] * s[k]) * q[n, k]. Below
+// the K-tiling threshold each task scales its A rows once into a per-thread
+// buffer (bounded: a long K goes in row chunks) and runs the unchanged NT
+// core on them; at or above it — a vocabulary-wide K, at the defaults — the
+// K-tiled core scales them a tile at a time instead. The per-tensor path is
+// the committed kernel, byte for byte.
 inline constexpr size_t kNtScaledFloatsMax = size_t{1} << 18;  // 1 MiB
 
 void GemmNTQ8(const float* A, const int8_t* B, float* C, size_t M, size_t N,
@@ -891,7 +912,7 @@ void GemmNTQ8(const float* A, const int8_t* B, float* C, size_t M, size_t N,
     });
     return;
   }
-  if (K >= kt.min_k && NtKTilesValid(kt)) {
+  if (TilesNtOverK(K, kt)) {
     // The K-tiled core scales its A rows a tile at a time: the row-chunk
     // path below hands the untiled core two rows at a vocabulary-wide K,
     // which is the traffic the tiling exists to remove.

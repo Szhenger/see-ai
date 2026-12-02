@@ -832,10 +832,16 @@ TEST(Gemm, TheKTiledNtCoreIsTheUntiledCoreBitForBit) {
   const k::NtKTiles untiled{1024, 64, 64, SIZE_MAX};
   // (k, cols, rows): tiles shorter and longer than K, a K that is and is not
   // a multiple of the tile, blocks narrower than a 4-column group and odd
-  // row blocks (which the core rounds to even), one-block-fits-all.
-  const k::NtKTiles settings[] = {{8, 4, 2, 0},      {16, 5, 3, 0},
-                                  {24, 64, 64, 0},   {64, 7, 1, 0},
-                                  {1024, 64, 64, 0}, {40, 1, 5, 0}};
+  // row blocks (which the core rounds to even), one-block-fits-all, and
+  // blocks of SIZE_MAX: the core clamps a block to the task's cell (rounded
+  // to even unclamped, a row block of SIZE_MAX is a loop step of zero).
+  const k::NtKTiles settings[] = {{8, 4, 2, 0},
+                                  {16, 5, 3, 0},
+                                  {24, 64, 64, 0},
+                                  {64, 7, 1, 0},
+                                  {1024, 64, 64, 0},
+                                  {40, 1, 5, 0},
+                                  {32, SIZE_MAX, SIZE_MAX, 0}};
   struct Shape {
     size_t M, N, K;
   };
@@ -883,11 +889,14 @@ TEST(Gemm, TheKTiledNtCoreIsTheUntiledCoreBitForBit) {
     }
   }
   // The shapes above are one task each (the grid wants 2^20 products a
-  // task), so their thread loop exercises the pool, not a split. This one
-  // is several tasks — every form's tiled core must be the untiled core's
-  // bits when the work is divided among threads too.
-  {
-    const size_t M = 24, N = 40, K = 9000;
+  // task), so their thread loop exercises the pool, not a split. These two
+  // are several tasks — every form's tiled core must be the untiled core's
+  // bits when the work is divided among threads too. The first splits into
+  // row bands. The second is two column bands (N is above the N tile), so
+  // a task's columns start past zero — with an odd row, a leftover column
+  // and a K % 8 tail in it.
+  for (const Shape& sh : {Shape{24, 40, 9000}, Shape{7, 601, 517}}) {
+    const size_t M = sh.M, N = sh.N, K = sh.K;
     const std::vector<float> a = RandnVector(M * K, 51);
     const std::vector<float> bt = RandnVector(N * K, 52);
     const std::vector<float> ks = RandnVector(K, 53);
@@ -914,7 +923,8 @@ TEST(Gemm, TheKTiledNtCoreIsTheUntiledCoreBitForBit) {
       const std::vector<float> want =
           RunAtWidth(1, M * N, [&](float* c) { form(c, untiled); });
       for (const k::NtKTiles& kt :
-           {k::NtKTiles{1024, 64, 64, 0}, k::NtKTiles{256, 12, 6, 0}})
+           {k::NtKTiles{1024, 64, 64, 0}, k::NtKTiles{256, 12, 6, 0},
+            k::NtKTiles{64, SIZE_MAX, SIZE_MAX, 0}})
         for (size_t threads : {size_t{1}, size_t{3}, size_t{8}})
           EXPECT_BITWISE_EQ_F32(
               want, RunAtWidth(threads, M * N, [&](float* c) { form(c, kt); }));
