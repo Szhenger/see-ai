@@ -561,13 +561,11 @@ void BlockedNT(const float* SEEML_RESTRICT A, const BType* SEEML_RESTRICT B,
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((always_inline))
 #endif
-inline void NtTilePair4(const float* SEEML_RESTRICT a0,
-                        const float* SEEML_RESTRICT a1,
-                        const float* SEEML_RESTRICT b0,
-                        const float* SEEML_RESTRICT b1,
-                        const float* SEEML_RESTRICT b2,
-                        const float* SEEML_RESTRICT b3, float* SEEML_RESTRICT p,
-                        float* SEEML_RESTRICT q, size_t len) {
+inline void
+NtTilePair4(const float* SEEML_RESTRICT a0, const float* SEEML_RESTRICT a1,
+            const float* SEEML_RESTRICT b0, const float* SEEML_RESTRICT b1,
+            const float* SEEML_RESTRICT b2, const float* SEEML_RESTRICT b3,
+            float* SEEML_RESTRICT p, float* SEEML_RESTRICT q, size_t len) {
   float p0[kNtLanes], p1[kNtLanes], p2[kNtLanes], p3[kNtLanes], q0[kNtLanes],
       q1[kNtLanes], q2[kNtLanes], q3[kNtLanes];
   for (size_t l = 0; l < kNtLanes; ++l) {
@@ -611,9 +609,9 @@ inline void NtTilePair4(const float* SEEML_RESTRICT a0,
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((always_inline))
 #endif
-inline void NtTileOne(const float* SEEML_RESTRICT a,
-                      const float* SEEML_RESTRICT b,
-                      float* SEEML_RESTRICT lanes, size_t len) {
+inline void
+NtTileOne(const float* SEEML_RESTRICT a, const float* SEEML_RESTRICT b,
+          float* SEEML_RESTRICT lanes, size_t len) {
   float acc[kNtLanes];
   for (size_t l = 0; l < kNtLanes; ++l) acc[l] = lanes[l];
   for (size_t k = 0; k < len; k += kNtLanes) {
