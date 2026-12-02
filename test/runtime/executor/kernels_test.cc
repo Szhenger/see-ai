@@ -820,6 +820,91 @@ TEST(ParallelDeterminism, GemmNtTailPathsAreThreadCountInvariant) {
     }
 }
 
+TEST(Gemm, TheKTiledNtCoreIsTheUntiledCoreBitForBit) {
+  // GemmNT's K tiling (kernel_policy.h, NtKTiles): a vocabulary-wide inner
+  // dimension streamed whole rows of B per output pair — 75 GFLOP/s at
+  // Qwen2.5-0.5B's head input gradient where the other forms ran at 230-290
+  // (2026-12-02). The tiled core carries each output's eight lane
+  // accumulators across the tiles, so it must be the untiled core's bits on
+  // every shape, storage form, tile setting and thread count — the tiling
+  // is a traversal, never a reduction order. `min_k` forces each path here:
+  // SIZE_MAX keeps the untiled core, 0 tiles everything.
+  const k::NtKTiles untiled{1024, 64, 64, SIZE_MAX};
+  // (k, cols, rows): tiles shorter and longer than K, a K that is and is not
+  // a multiple of the tile, blocks narrower than a 4-column group and odd
+  // row blocks (which the core rounds to even), one-block-fits-all.
+  const k::NtKTiles settings[] = {{8, 4, 2, 0},      {16, 5, 3, 0},
+                                  {24, 64, 64, 0},   {64, 7, 1, 0},
+                                  {1024, 64, 64, 0}, {40, 1, 5, 0}};
+  struct Shape {
+    size_t M, N, K;
+  };
+  // K % 8 tails of 0, 5 and 7; K below one lane block; odd M; N % 4 != 0;
+  // N across the default N tile.
+  const Shape shapes[] = {{5, 259, 21}, {6, 9, 64},  {7, 13, 127},
+                          {1, 3, 5},    {9, 6, 200}, {4, 8, 1031}};
+  for (const Shape& sh : shapes) {
+    const size_t M = sh.M, N = sh.N, K = sh.K;
+    const std::vector<float> a = RandnVector(M * K, 41);
+    const std::vector<float> bt = RandnVector(N * K, 42);
+    const std::vector<float> d = RandnVector(M * N, 43);
+    const std::vector<float> ks = RandnVector(K, 44);
+    std::vector<int8_t> q8(N * K);
+    for (size_t i = 0; i < q8.size(); ++i)
+      q8[i] = static_cast<int8_t>((i * 53 + 7) % 255 - 127);
+    std::vector<uint16_t> bh(N * K);
+    for (size_t i = 0; i < bh.size(); ++i)
+      bh[i] = seeml::update::Float32ToBf16Bits(bt[i]);
+    // Five forms: f32, f32 with an addend and a scale, int8 per tensor,
+    // int8 per column (the tiled core scales A a tile at a time), bf16.
+    using Run = std::function<void(float*, const k::NtKTiles&)>;
+    const Run forms[] = {[&](float* c, const k::NtKTiles& kt) {
+      k::GemmNT(a.data(), bt.data(), c, M, N, K, k::kDefaultGemmTiles, nullptr,
+                1.0f, kt);
+    }, [&](float* c, const k::NtKTiles& kt) {
+      k::GemmNT(a.data(), bt.data(), c, M, N, K, k::kDefaultGemmTiles, d.data(),
+                0.37f, kt);
+    }, [&](float* c, const k::NtKTiles& kt) {
+      k::GemmNTQ8(a.data(), q8.data(), c, M, N, K, 0.02f, k::kDefaultGemmTiles,
+                  nullptr, kt);
+    }, [&](float* c, const k::NtKTiles& kt) {
+      k::GemmNTQ8(a.data(), q8.data(), c, M, N, K, 99.0f, k::kDefaultGemmTiles,
+                  ks.data(), kt);
+    }, [&](float* c, const k::NtKTiles& kt) {
+      k::GemmNTBF16(a.data(), bh.data(), c, M, N, K, k::kDefaultGemmTiles, kt);
+    }};
+    for (const Run& form : forms) {
+      const std::vector<float> want =
+          RunAtWidth(1, M * N, [&](float* c) { form(c, untiled); });
+      for (const k::NtKTiles& kt : settings)
+        for (size_t threads : {size_t{1}, size_t{3}, size_t{8}})
+          EXPECT_BITWISE_EQ_F32(
+              want, RunAtWidth(threads, M * N, [&](float* c) { form(c, kt); }));
+    }
+  }
+  // The defaults tile at their own threshold and leave shorter K alone;
+  // a tile that is not a multiple of the lane count is not a tiling the
+  // core accepts — it keeps the untiled core rather than move a term to
+  // another lane.
+  EXPECT_TRUE(k::NtKTilesValid(k::kDefaultNtKTiles));
+  EXPECT_EQ(k::kDefaultNtKTiles.k % 8, 0u);
+  EXPECT_FALSE(k::NtKTilesValid(k::NtKTiles{12, 64, 64, 0}));
+  {
+    const size_t M = 3, N = 5, K = k::kDefaultNtKTiles.min_k + 13;
+    const std::vector<float> a = RandnVector(M * K, 45);
+    const std::vector<float> bt = RandnVector(N * K, 46);
+    auto at = [&](const k::NtKTiles& kt) {
+      return RunAtWidth(8, M * N, [&](float* c) {
+        k::GemmNT(a.data(), bt.data(), c, M, N, K, k::kDefaultGemmTiles,
+                  nullptr, 1.0f, kt);
+      });
+    };
+    const std::vector<float> want = at(untiled);
+    EXPECT_BITWISE_EQ_F32(want, at(k::kDefaultNtKTiles));
+    EXPECT_BITWISE_EQ_F32(want, at(k::NtKTiles{12, 64, 64, 0}));
+  }
+}
+
 TEST(Gemm, Q8NtIsBitwiseTheF32NtOverTheWidenedMatrixTimesScale) {
   // #104: GemmNTQ8 widens each eight-wide block of B before the lane loop
   // (so the int8 form vectorizes like the f32 one). Widening is exact, the

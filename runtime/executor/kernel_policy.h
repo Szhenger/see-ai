@@ -76,6 +76,44 @@ struct GemmTiles {
 };
 inline constexpr GemmTiles kDefaultGemmTiles{};
 
+// The transposed product's K tiling (gemm.cc, BlockedNTKTiled). GemmNT is a
+// dot-product form: without tiling over K, every output streams one whole
+// A row against one whole B row, and at a vocabulary-wide inner dimension
+// (Qwen2.5-0.5B's head input gradient, K = 151,936: 600 KB a row) the
+// product ran at 75 GFLOP/s where the other forms ran at 230-290, and
+// gained 1.9x from ten threads where they gained 5-6x (measured
+// 2026-12-02). With `k` columns of K handled at a time for a block of rows
+// and `cols` outputs, a B slab is read once per row block, not once per
+// row pair.
+//
+// A traversal, never a bit: each output's eight lane accumulators persist
+// across the tiles, so lane l still takes every k = l (mod 8) in
+// increasing k, the K % 8 tail still follows the last full block, and the
+// lanes still combine once, in lane order. `k` must be a multiple of the
+// lane count for that to hold (NtKTilesValid). Products with K below
+// `min_k` keep the untiled core, which is the same arithmetic.
+//
+// The defaults are a sweep on one Apple M5 (512 x 896 outputs, ten threads,
+// 2026-12-02, on battery, ratios against the untiled core). f32 B: 0.8-0.97x
+// at K = 4,864, 0.9-1.02x at 8,192, 1.4x at 16,384, 1.9x at 32,768, 2.0x at
+// 49,152 and 2.8-2.9x at 151,936 (73 -> 211 GFLOP/s), with tiles of 256 to
+// 2,048 within a few percent of each other and 4,096 clearly worse. int8 B
+// (rows a quarter the size, so less to gain): 1.03x at 16,384, 1.07x at
+// 49,152, 1.3-1.5x at 151,936. The threshold is where no form loses.
+//
+// A process-wide policy, not a plan field: the result cannot depend on it.
+struct NtKTiles {
+  size_t k = 1024;       // K columns per tile; a multiple of 8
+  size_t cols = 64;      // output columns per accumulator block
+  size_t rows = 64;      // output rows per accumulator block
+  size_t min_k = 16384;  // tile only at or above this inner dimension
+  bool operator==(const NtKTiles&) const = default;
+};
+inline constexpr NtKTiles kDefaultNtKTiles{};
+inline bool NtKTilesValid(const NtKTiles& t) {
+  return t.k > 0 && t.k % 8 == 0 && t.cols > 0 && t.rows > 0;
+}
+
 /// Whether a tile pair is one the kernels accept (the header contract).
 inline bool GemmTilesValid(const GemmTiles& t) {
   return t.k > 0 && t.k % 4 == 0 && t.n > 0;
