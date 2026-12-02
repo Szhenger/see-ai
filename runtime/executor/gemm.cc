@@ -59,12 +59,15 @@ namespace {
 //
 // The panel is a fixed 32 KiB local — no allocation, within any thread
 // stack the runtime targets — and the N tile is clamped so a tile always
-// fits it; a geometry change is a traversal change, never a bit. (The one
-// buffer a GEMM kernel owns is GemmNTQ8's per-column form: a per-thread
-// vector, at most 1 MiB, that grows once and is reused — see there.) Measured
-// on one Apple M5 core, bit-identical on every shape: 1.6-3.2x on f32
-// (30 -> 54 GFLOP/s at D=512 projections, 14 -> 46 at SmolLM's 49k-vocab
-// head) and 2.2-2.5x on int8 weights.
+// fits it; a geometry change is a traversal change, never a bit. (The
+// buffers a GEMM kernel owns are the NT forms': GemmNTQ8's per-column
+// scaled rows, a per-thread vector of at most 1 MiB, and the K-tiled core's
+// lane accumulators and its scaled-A and widened-B slabs, bounded by
+// NtKTiles — 128, 256 and 256 KiB at the defaults, one set a thread for
+// all three storage forms. Each grows once and is reused — see there.)
+// Measured on one Apple M5 core, bit-identical on every shape: 1.6-3.2x on
+// f32 (30 -> 54 GFLOP/s at D=512 projections, 14 -> 46 at SmolLM's
+// 49k-vocab head) and 2.2-2.5x on int8 weights.
 inline constexpr size_t kGemmRowBlock = 4;
 // A's orientation is a template parameter, not a run-time flag: the row
 // block reads sixteen A scalars per quad, and a branch in each of them
@@ -525,6 +528,260 @@ void BlockedNT(const float* SEEML_RESTRICT A, const BType* SEEML_RESTRICT B,
   }
 }
 
+// --- K-tiled dot-product core (2026-12-02) -----------------------------------
+// BlockedNT streams one whole A row against whole B rows for every output.
+// At a vocabulary-wide K that is the product's memory traffic: B is read
+// from memory once per row pair. Here K is the outer loop of a block of
+// rows x cols outputs, so a slab of B (cols x tile floats) serves the whole
+// block while it is cached.
+//
+// The price is state: an output's eight lane accumulators must outlive a
+// tile, so they live in a per-thread buffer (rows x cols x 8 floats), are
+// loaded into locals for a group's pass over one tile — the vectorizer
+// needs them in registers, as everywhere in this file — and stored back.
+// Nothing about the reduction moves: lane l of an output takes its k = l
+// (mod 8) terms in increasing k across the tiles (the tile is a multiple of
+// the lane count), the K % 8 tail follows the last full block, the lanes
+// combine once in lane order, and alpha multiplies the finished sum — the
+// expressions of NtRow and BlockedNT, term for term. Bit-identical to the
+// untiled core on every shape, storage form and thread count.
+//
+// int8 and bf16 B are widened to f32 a slab at a time (cols x tile floats,
+// a third per-thread buffer) and the one f32 group kernel runs on the slab:
+// widening is exact, so it is the same product on the same values, and the
+// slab serves every row of the block — the packed-panel idea of the NN
+// core.
+//
+// `k_scale` (GemmNTQ8's per-column scales) scales the block's A rows one
+// tile at a time into a second per-thread slab: A[m, k] * k_scale[k], the
+// product the untiled path forms a row chunk at a time.
+
+static_assert(kNtKTileUnit == kNtLanes,
+              "NtKTilesValid (kernel_policy.h) admits a K tile by the lane "
+              "count: a tile that split a lane block would move its terms to "
+              "other lanes, and so change the bits");
+
+/// The K-tiled core's per-thread buffers: the lane accumulators, the
+/// scaled-A slab and the widened-B slab. One set a thread for every storage
+/// form — locals of the core's template would be a set per instantiation.
+struct NtKTileScratch {
+  std::vector<float> lanes, slab, wide;
+};
+inline NtKTileScratch& NtKTileBuffers() {
+  thread_local NtKTileScratch scratch;
+  return scratch;
+}
+
+/// One tile of (two rows, four columns): BlockedNT's paired group over the
+/// `len` columns of K the operand pointers start at (a multiple of the lane
+/// count), accumulators in and out through `p` / `q` (4 x 8 lanes).
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline void
+NtTilePair4(const float* SEEML_RESTRICT a0, const float* SEEML_RESTRICT a1,
+            const float* SEEML_RESTRICT b0, const float* SEEML_RESTRICT b1,
+            const float* SEEML_RESTRICT b2, const float* SEEML_RESTRICT b3,
+            float* SEEML_RESTRICT p, float* SEEML_RESTRICT q, size_t len) {
+  float p0[kNtLanes], p1[kNtLanes], p2[kNtLanes], p3[kNtLanes], q0[kNtLanes],
+      q1[kNtLanes], q2[kNtLanes], q3[kNtLanes];
+  for (size_t l = 0; l < kNtLanes; ++l) {
+    p0[l] = p[0 * kNtLanes + l];
+    p1[l] = p[1 * kNtLanes + l];
+    p2[l] = p[2 * kNtLanes + l];
+    p3[l] = p[3 * kNtLanes + l];
+    q0[l] = q[0 * kNtLanes + l];
+    q1[l] = q[1 * kNtLanes + l];
+    q2[l] = q[2 * kNtLanes + l];
+    q3[l] = q[3 * kNtLanes + l];
+  }
+  for (size_t k = 0; k < len; k += kNtLanes) {
+    auto fold = [&](size_t l, float v0, float v1, float v2, float v3) {
+      const float x = a0[k + l], y = a1[k + l];
+      p0[l] += x * v0;
+      p1[l] += x * v1;
+      p2[l] += x * v2;
+      p3[l] += x * v3;
+      q0[l] += y * v0;
+      q1[l] += y * v1;
+      q2[l] += y * v2;
+      q3[l] += y * v3;
+    };
+    for (size_t l = 0; l < kNtLanes; ++l)
+      fold(l, b0[k + l], b1[k + l], b2[k + l], b3[k + l]);
+  }
+  for (size_t l = 0; l < kNtLanes; ++l) {
+    p[0 * kNtLanes + l] = p0[l];
+    p[1 * kNtLanes + l] = p1[l];
+    p[2 * kNtLanes + l] = p2[l];
+    p[3 * kNtLanes + l] = p3[l];
+    q[0 * kNtLanes + l] = q0[l];
+    q[1 * kNtLanes + l] = q1[l];
+    q[2 * kNtLanes + l] = q2[l];
+    q[3 * kNtLanes + l] = q3[l];
+  }
+}
+
+/// One tile of (one row, one column): NtRow's single group over `len`.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline void
+NtTileOne(const float* SEEML_RESTRICT a, const float* SEEML_RESTRICT b,
+          float* SEEML_RESTRICT lanes, size_t len) {
+  float acc[kNtLanes];
+  for (size_t l = 0; l < kNtLanes; ++l) acc[l] = lanes[l];
+  for (size_t k = 0; k < len; k += kNtLanes) {
+    for (size_t l = 0; l < kNtLanes; ++l) acc[l] += a[k + l] * b[k + l];
+  }
+  for (size_t l = 0; l < kNtLanes; ++l) lanes[l] = acc[l];
+}
+
+/// One tile of one accumulator block: `rows` A rows (row r at a_tile +
+/// r * a_ld) against `cols` f32 B rows (column c at b_tile + c * b_ld) over
+/// `len` columns of K, lanes at lanes[(r * cols + c) * 8]. One function,
+/// not inlined, for every storage form: the int8 and bf16 instantiations
+/// of BlockedNTKTiled hand it their widened slab, and so run the machine
+/// code the f32 form runs. (Inlined into the int8 instantiation the same
+/// source compiled to a loop six times slower — 6 against 43 GFLOP/s on one
+/// core, 2026-12-02.)
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void NtTileBlock(const float* a_tile, size_t a_ld, const float* b_tile,
+                 size_t b_ld, float* lanes, size_t rows, size_t cols,
+                 size_t len) {
+  auto lane_of = [&](size_t r, size_t c) {
+    return lanes + (r * cols + c) * kNtLanes;
+  };
+  size_t r = 0;
+  for (; r + 2 <= rows; r += 2) {
+    const float* SEEML_RESTRICT a0 = a_tile + (r + 0) * a_ld;
+    const float* SEEML_RESTRICT a1 = a_tile + (r + 1) * a_ld;
+    size_t c = 0;
+    for (; c + 4 <= cols; c += 4) {
+      const float* SEEML_RESTRICT b = b_tile + c * b_ld;
+      NtTilePair4(a0, a1, b, b + b_ld, b + 2 * b_ld, b + 3 * b_ld,
+                  lane_of(r, c), lane_of(r + 1, c), len);
+    }
+    for (; c < cols; ++c) {
+      const float* SEEML_RESTRICT b = b_tile + c * b_ld;
+      NtTileOne(a0, b, lane_of(r, c), len);
+      NtTileOne(a1, b, lane_of(r + 1, c), len);
+    }
+  }
+  if (r < rows) {  // the block's odd row
+    const float* SEEML_RESTRICT a = a_tile + r * a_ld;
+    for (size_t c = 0; c < cols; ++c)
+      NtTileOne(a, b_tile + c * b_ld, lane_of(r, c), len);
+  }
+}
+
+template <typename BType>
+void BlockedNTKTiled(const float* SEEML_RESTRICT A,
+                     const BType* SEEML_RESTRICT B, float* SEEML_RESTRICT C,
+                     size_t m_begin, size_t m_end, size_t n_begin, size_t n_end,
+                     size_t N, size_t K, float alpha, const NtKTiles& kt,
+                     const float* k_scale) {
+  NtKTileScratch& tls = NtKTileBuffers();
+  constexpr bool kWiden = !std::is_same_v<BType, float>;
+  const size_t k_full = K - K % kNtLanes;  // the blocks the lane loops take
+  const size_t tile_k = kt.k;
+  // A block is at most the task's cell. NtKTilesValid admits any positive
+  // extent, and one past the cell would wrap the loop steps below: a row
+  // block of SIZE_MAX rounds to a step of zero.
+  const size_t block_cols = MinZ(kt.cols, n_end - n_begin);
+  // An even row block: a row pair never straddles two blocks, though where
+  // the pairs fall is a traversal too.
+  const size_t cell_rows = MinZ(kt.rows, m_end - m_begin);
+  const size_t block_rows = cell_rows + (cell_rows & 1);
+  for (size_t mb = m_begin; mb < m_end; mb += block_rows) {
+    const size_t rows = MinZ(block_rows, m_end - mb);
+    for (size_t n0 = n_begin; n0 < n_end; n0 += block_cols) {
+      const size_t cols = MinZ(block_cols, n_end - n0);
+      const size_t need = rows * cols * kNtLanes;
+      if (tls.lanes.size() < need) tls.lanes.resize(need);
+      float* const lanes = tls.lanes.data();
+      std::fill(lanes, lanes + need, 0.0f);
+      auto lane_of = [&](size_t r, size_t c) {
+        return lanes + (r * cols + c) * kNtLanes;
+      };
+      for (size_t k0 = 0; k0 < K; k0 += tile_k) {
+        const size_t k1 = MinZ(k0 + tile_k, K);
+        const size_t kf = MinZ(k1, k_full);  // this tile's full blocks end
+        // The block's A rows over [k0, k1): in place, or scaled per column
+        // into the slab. Row r's tile starts at a_tile + r * a_ld.
+        const size_t span = k1 - k0;
+        const float* a_tile = A + mb * K + k0;
+        size_t a_ld = K;
+        if (k_scale) {
+          if (tls.slab.size() < rows * span) tls.slab.resize(rows * span);
+          float* const slab = tls.slab.data();
+          for (size_t r = 0; r < rows; ++r) {
+            const float* SEEML_RESTRICT src = A + (mb + r) * K + k0;
+            float* SEEML_RESTRICT dst = slab + r * span;
+            for (size_t k = 0; k < span; ++k) dst[k] = src[k] * k_scale[k0 + k];
+          }
+          a_tile = slab;
+          a_ld = span;
+        }
+        const size_t len = kf - k0;  // this tile's full lane blocks
+        // The block's B rows over the tile's full blocks, as f32: in place,
+        // or widened into the slab. Column c starts at b_tile + c * b_ld.
+        const float* b_tile = nullptr;
+        size_t b_ld = K;
+        if constexpr (kWiden) {
+          if (tls.wide.size() < cols * len) tls.wide.resize(cols * len);
+          float* const wide = tls.wide.data();
+          for (size_t c = 0; c < cols; ++c) {
+            const BType* SEEML_RESTRICT src = B + (n0 + c) * K + k0;
+            float* SEEML_RESTRICT dst = wide + c * len;
+            for (size_t k = 0; k < len; ++k)
+              dst[k] = static_cast<float>(src[k]);
+          }
+          b_tile = wide;
+          b_ld = len;
+        } else {
+          b_tile = B + n0 * K + k0;
+        }
+        if (len != 0)
+          NtTileBlock(a_tile, a_ld, b_tile, b_ld, lanes, rows, cols, len);
+        // The K % 8 tail lies in the last tile, after its full blocks: the
+        // same k -> lane rule, one product at a time, as NtRow's.
+        for (size_t k = kf; k < k1; ++k) {
+          const size_t l = k % kNtLanes;
+          for (size_t rr = 0; rr < rows; ++rr) {
+            const float a = a_tile[rr * a_ld + (k - k0)];
+            for (size_t c = 0; c < cols; ++c)
+              lane_of(rr, c)[l] += a * static_cast<float>(B[(n0 + c) * K + k]);
+          }
+        }
+      }
+      for (size_t r = 0; r < rows; ++r) {
+        float* SEEML_RESTRICT c_row = C + (mb + r) * N + n0;
+        for (size_t c = 0; c < cols; ++c) {
+          const float* SEEML_RESTRICT acc = lane_of(r, c);
+          float sum = acc[0];
+          for (size_t l = 1; l < kNtLanes; ++l) sum += acc[l];  // fixed order
+          c_row[c] = alpha * sum;
+        }
+      }
+    }
+  }
+}
+
+/// The NT core for one task: K-tiled at or above the policy's threshold,
+/// the untiled core below it — the same bits either way.
+template <typename BType>
+inline void NtCore(const float* A, const BType* B, float* C, size_t m0,
+                   size_t m1, size_t n0, size_t n1, size_t N, size_t K,
+                   float alpha, size_t tile_n, const NtKTiles& kt) {
+  if (TilesNtOverK(K, kt))
+    BlockedNTKTiled(A, B, C, m0, m1, n0, n1, N, K, alpha, kt, nullptr);
+  else
+    BlockedNT(A, B, C, m0, m1, n0, n1, N, K, alpha, tile_n);
+}
+
 // Fused epilogue over the finished C-row range [m_begin, m_end):
 // C[m,n] = act(C[m,n] + bias[n]), applied after the row's accumulation
 // completes — the rows are still hot from the write-back. Per element this
@@ -592,11 +849,11 @@ void GemmNN(const float* A, const float* B, float* C, size_t M, size_t N,
 }
 
 void GemmNT(const float* A, const float* B, float* C, size_t M, size_t N,
-            size_t K, const GemmTiles& tiles, const float* addend,
-            float alpha) {
+            size_t K, const GemmTiles& tiles, const float* addend, float alpha,
+            const NtKTiles& kt) {
   ForEachGemmTask(M, N, K, tiles,
                   [&](size_t m0, size_t m1, size_t n0, size_t n1) {
-    BlockedNT(A, B, C, m0, m1, n0, n1, N, K, alpha, tiles.n);
+    NtCore(A, B, C, m0, m1, n0, n1, N, K, alpha, tiles.n, kt);
     if (addend) AddendRows(C, addend, m0, m1, n0, n1, N);
   });
 }
@@ -637,19 +894,31 @@ void GemmNNQ8(const float* A, const int8_t* B, float* C, size_t M, size_t N,
 }
 
 // Per-column int8 scales in the dX GEMM (v17) sit on the reduction axis:
-// sum_k A[m, k] * q[n, k] * s[k] = sum_k (A[m, k] * s[k]) * q[n, k]. Each
-// task scales its A rows once into a per-thread buffer (bounded: a
-// vocabulary-wide K goes in row chunks) and runs the unchanged NT core on
-// them — the per-tensor path is the committed kernel, byte for byte.
+// sum_k A[m, k] * q[n, k] * s[k] = sum_k (A[m, k] * s[k]) * q[n, k]. Below
+// the K-tiling threshold each task scales its A rows once into a per-thread
+// buffer (bounded: a long K goes in row chunks) and runs the unchanged NT
+// core on them; at or above it — a vocabulary-wide K, at the defaults — the
+// K-tiled core scales them a tile at a time instead. The per-tensor path is
+// the committed kernel, byte for byte.
 inline constexpr size_t kNtScaledFloatsMax = size_t{1} << 18;  // 1 MiB
 
 void GemmNTQ8(const float* A, const int8_t* B, float* C, size_t M, size_t N,
               size_t K, float scale, const GemmTiles& tiles,
-              const float* k_scale) {
+              const float* k_scale, const NtKTiles& kt) {
   if (!k_scale) {
     ForEachGemmTask(M, N, K, tiles,
                     [&](size_t m0, size_t m1, size_t n0, size_t n1) {
-      BlockedNT(A, B, C, m0, m1, n0, n1, N, K, scale, tiles.n);
+      NtCore(A, B, C, m0, m1, n0, n1, N, K, scale, tiles.n, kt);
+    });
+    return;
+  }
+  if (TilesNtOverK(K, kt)) {
+    // The K-tiled core scales its A rows a tile at a time: the row-chunk
+    // path below hands the untiled core two rows at a vocabulary-wide K,
+    // which is the traffic the tiling exists to remove.
+    ForEachGemmTask(M, N, K, tiles,
+                    [&](size_t m0, size_t m1, size_t n0, size_t n1) {
+      BlockedNTKTiled(A, B, C, m0, m1, n0, n1, N, K, 1.0f, kt, k_scale);
     });
     return;
   }
@@ -687,11 +956,11 @@ void GemmNNBF16(const float* A, const uint16_t* B, float* C, size_t M, size_t N,
 }
 
 void GemmNTBF16(const float* A, const uint16_t* B, float* C, size_t M, size_t N,
-                size_t K, const GemmTiles& tiles) {
+                size_t K, const GemmTiles& tiles, const NtKTiles& kt) {
   const auto* Bh = reinterpret_cast<const up::Bf16*>(B);
   ForEachGemmTask(M, N, K, tiles,
                   [&](size_t m0, size_t m1, size_t n0, size_t n1) {
-    BlockedNT(A, Bh, C, m0, m1, n0, n1, N, K, 1.0f, tiles.n);
+    NtCore(A, Bh, C, m0, m1, n0, n1, N, K, 1.0f, tiles.n, kt);
   });
 }
 

@@ -278,7 +278,11 @@ extracts them from the dispatcher. Subsystems with code today:
   `RowGrain`). The CPU GEMM tile geometry (`GemmTiles`) arrives per plan
   from the header (v11) through `ExecutorBackend::Configure`; zero fields
   select the compiled-in defaults (`-DSEEML_GEMM_TILE_K/N`, 64 and 256).
-  Tiles change throughput only, never bits.
+  Tiles change throughput only, never bits. The transposed product's K
+  tiling (`NtKTiles`: 1,024-column tiles over 64 × 64 blocks of outputs,
+  from an inner dimension of 16,384) is a compiled-in policy, not a plan
+  field, and a traversal too: the tiled and untiled cores compute the same
+  bits.
 - **pipeline/** — `dataset` (SDS validation, seeded per-epoch permutation) and
   `batch_pipeline` (one producer thread staging batch *s+1* during step *s*
   over a mutex + condvar; provably identical batch sequence to serial, no
@@ -405,8 +409,8 @@ test of the compiler-emitted GEMM source.
   host cannot run (no Metal device): reported and counted as `[  SKIPPED ]`
   with its reason, apart from the passes, never a failure. Exit codes:
   0 no test failed / 1 fail / 2 usage or empty selection. 34 suite executables mirror the source tree
-  one-to-one (and one replays the fuzz seeds), 668 tests in all, and 285 more in the Python plane's
-  `test/tool/` (counted on macOS, 2026-11-25; the live counts are the suite
+  one-to-one (and one replays the fuzz seeds), 669 tests in all, and 285 more in the Python plane's
+  `test/tool/` (counted on macOS, 2026-12-02; the live counts are the suite
   list of `build/build.sh`, each suite's `--list`, and what `unittest
   discover` reports).
 - **Fixtures** (`test/support/`) — seeded in-process builders for models,

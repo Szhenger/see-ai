@@ -63,8 +63,11 @@ void GemmNN(const float* A, const float* B, float* C, size_t M, size_t N,
 // site, without the pass.
 void GemmNT(const float* A, const float* B, float* C, size_t M, size_t N,
             size_t K, const GemmTiles& tiles = kDefaultGemmTiles,
-            const float* addend = nullptr,
-            float alpha = 1.0f);  // C = [D +] alpha * A[M,K] @ B[N,K]^T
+            const float* addend = nullptr, float alpha = 1.0f,
+            const NtKTiles& kt = kDefaultNtKTiles);
+// C = [D +] alpha * A[M,K] @ B[N,K]^T. `kt` is the K tiling of the three NT
+// forms (kernel_policy.h): a traversal only — every setting, and the
+// untiled core, compute the same bits.
 void GemmTN(const float* A, const float* B, float* C, size_t M, size_t N,
             size_t K, const GemmTiles& tiles = kDefaultGemmTiles,
             const float* addend = nullptr,
@@ -87,7 +90,8 @@ void GemmNNQ8(
 // C = A[M,K] @ (scale*B)[K,N]
 void GemmNTQ8(const float* A, const int8_t* B, float* C, size_t M, size_t N,
               size_t K, float scale, const GemmTiles& tiles = kDefaultGemmTiles,
-              const float* k_scale = nullptr);
+              const float* k_scale = nullptr,
+              const NtKTiles& kt = kDefaultNtKTiles);
 // C = A[M,K] @ (scale*B)[N,K]^T
 // Per-column scales (plan v17, kFlagQ8ColScale): with `col_scale` (float[N])
 // the NN form computes C[m, n] = act(col_scale[n] * sum_k A[m, k] * q[k, n]);
@@ -104,7 +108,8 @@ void GemmNNBF16(
     const GemmTiles& tiles = kDefaultGemmTiles);
 // C = A[M,K] @ widen(B)[K,N]
 void GemmNTBF16(const float* A, const uint16_t* B, float* C, size_t M, size_t N,
-                size_t K, const GemmTiles& tiles = kDefaultGemmTiles);
+                size_t K, const GemmTiles& tiles = kDefaultGemmTiles,
+                const NtKTiles& kt = kDefaultNtKTiles);
 // C = A[M,K] @ widen(B)[N,K]^T
 
 // --- Elementwise / broadcast -------------------------------------------------
