@@ -79,8 +79,13 @@ Usage:
 Exit codes: 0 granted / verified; 3 refused / not verified; 1 unusable
 input; 2 bad arguments. Needs NumPy for `certify`; `verify` is standard
 library only.
+
+The relaxed arm's matrix products run a block of output rows per thread:
+SEEML_CERTIFY_THREADS sets how many (default: the host's cores, up to
+eight). A speed knob only — the certificate is the same at any count.
 """
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import math
@@ -307,19 +312,27 @@ class LaneBackend(fx.NumpyBackend):
         lanes are walked one k at a time — the same f32 additions in the
         same order as `_lane_sum` over the materialized products, without
         the [M, N, K] tensor that order would need (58 GB at a 49,152-wide
-        LM head)."""
+        LM head).
+
+        A [M, K] @ [K, N] product goes by row blocks (`_matmul_blocks`):
+        the same multiplies and adds, element for element, so the same
+        bits. Walked whole, one k at a time, the product was 96 % of a
+        certification run and put a 0.5 B-parameter plan out of reach (a
+        rank-one update of the full [M, N] output per k: 311 MB a step at
+        a 151,936-wide head)."""
         np = self.np
         a32 = np.asarray(a).astype(np.float32)
         b32 = np.asarray(b).astype(np.float32)
         k = a32.shape[-1]
-        acc = np.zeros(a32.shape[:-1] + (b32.shape[-1], self.lanes),
-                       np.float32)
-        for i in range(k):
-            acc[..., i % self.lanes] += a32[..., :, i, None] * b32[..., i, None, :]
-        out = acc
-        while out.shape[-1] > 1:
-            out = out[..., 0::2] + out[..., 1::2]
-        out = out[..., 0]
+        if a32.ndim == 2 and b32.ndim == 2:
+            out = self._matmul_blocks(a32, b32)
+        else:
+            acc = np.zeros(a32.shape[:-1] + (b32.shape[-1], self.lanes),
+                           np.float32)
+            for i in range(k):
+                acc[..., i % self.lanes] += (a32[..., :, i, None] *
+                                             b32[..., i, None, :])
+            out = self._lane_tree(acc)
         b32 = np.swapaxes(b32, -1, -2)
         # A bf16-rounded input (v18) adds its unit roundoff to every term,
         # on top of the summation's gamma; the term is over the rounded
@@ -330,6 +343,64 @@ class LaneBackend(fx.NumpyBackend):
                              np.abs(np.swapaxes(b32, -1, -2).astype(
                                  np.float64))), out)
         return out.astype(np.float64)
+
+    @staticmethod
+    def _lane_tree(acc):
+        """[..., lanes] -> [...]: the fixed pairwise tree over the lanes."""
+        while acc.shape[-1] > 1:
+            acc = acc[..., 0::2] + acc[..., 1::2]
+        return acc[..., 0]
+
+    # A row block's output, in float32 elements: the block and its product
+    # temporary stay in cache while every k passes over them.
+    BLOCK_FLOATS = 1 << 16
+
+    def _matmul_blocks(self, a32, b32):
+        """`matmul`'s schedule for a 2-D product, a block of output rows at
+        a time. Per output element nothing moves: lane k mod W takes
+        f32(a[m, k] * b[k, n]) in increasing k, and the lanes combine by
+        the same tree. A traversal only — the blocks are disjoint rows, so
+        the result does not depend on the block size or on how many
+        workers take them (NumPy's ufuncs release the interpreter lock, so
+        the blocks run on threads)."""
+        np = self.np
+        m, k = a32.shape
+        n = b32.shape[1]
+        lanes = self.lanes
+        b32 = np.ascontiguousarray(b32)
+        rows = max(1, min(m, self.BLOCK_FLOATS // max(1, n)))
+        out = np.empty((m, n), np.float32)
+
+        def block(m0):
+            m1 = min(m, m0 + rows)
+            cols = np.ascontiguousarray(a32[m0:m1].T)  # [K, rows]
+            acc = np.zeros((lanes, m1 - m0, n), np.float32)
+            term = np.empty((m1 - m0, n), np.float32)
+            for i in range(k):
+                np.multiply(cols[i][:, None], b32[i][None, :], out=term)
+                lane = acc[i % lanes]
+                np.add(lane, term, out=lane)
+            out[m0:m1] = self._lane_tree(np.moveaxis(acc, 0, -1))
+
+        starts = range(0, m, rows)
+        workers = min(len(starts), matmul_workers())
+        if workers <= 1:
+            for m0 in starts:
+                block(m0)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+                list(pool.map(block, starts))
+        return out
+
+
+def matmul_workers():
+    """Threads for the relaxed arm's row blocks: SEEML_CERTIFY_THREADS, else
+    the host's cores up to eight. A speed knob only (`_matmul_blocks`)."""
+    try:
+        asked = int(os.environ.get("SEEML_CERTIFY_THREADS", "0"))
+    except ValueError:
+        asked = 0
+    return asked if asked > 0 else min(8, os.cpu_count() or 1)
 
 
 class DryMemory:

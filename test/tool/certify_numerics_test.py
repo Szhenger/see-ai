@@ -525,6 +525,56 @@ class RelaxedModelTest(unittest.TestCase):
         self.assertEqual(got.dtype, np.float32)
         np.testing.assert_array_equal(got, np.array(want, np.float32))
 
+    def test_the_gemm_is_the_lane_schedule_whatever_the_traversal(self):
+        # LaneBackend.matmul walks a 2-D product by row blocks on threads
+        # (2026-12-03: walked whole it was 96 % of a certification run and
+        # put a 0.5 B-parameter plan out of reach). The schedule it models
+        # must not move: lane k mod W takes f32(a[m, k] * b[k, n]) in
+        # increasing k, then the pairwise tree — here against that schedule
+        # written out one k at a time, bit for bit, for a K that is not a
+        # multiple of the lanes, a K below the lane count, one row, an N
+        # wide enough for one-row blocks, an M that is not a multiple of the
+        # block, and with one worker or eight.
+        def schedule(a, b, lanes):
+            a32, b32 = a.astype(np.float32), b.astype(np.float32)
+            acc = np.zeros((a32.shape[0], b32.shape[1], lanes), np.float32)
+            for i in range(a32.shape[1]):
+                acc[..., i % lanes] += a32[:, i, None] * b32[i, None, :]
+            while acc.shape[-1] > 1:
+                acc = acc[..., 0::2] + acc[..., 1::2]
+            return acc[..., 0].astype(np.float64)
+
+        rng = np.random.default_rng(3)
+        shapes = [(3, 11, 5), (1, 5, 7), (4, 3, 9), (1, 64, 70000),
+                  (7, 13, 70001), (130, 203, 33), (2, 1, 3), (64, 1031, 16)]
+        saved = os.environ.get("SEEML_CERTIFY_THREADS")
+        try:
+            for lanes in (4, 8):
+                for m, k, n in shapes:
+                    a = rng.standard_normal((m, k))
+                    b = rng.standard_normal((k, n))
+                    want = schedule(a, b, lanes)
+                    bounds = set()
+                    for workers in ("1", "8"):
+                        os.environ["SEEML_CERTIFY_THREADS"] = workers
+                        x = cn.LaneBackend(lanes)
+                        got = x.matmul(a, b)
+                        np.testing.assert_array_equal(got, want, str((m, k, n)))
+                        bounds.add(x.bound_rel)
+                    self.assertEqual(len(bounds), 1)
+            # the block size is a traversal too
+            a, b = rng.standard_normal((9, 37)), rng.standard_normal((37, 21))
+            want = schedule(a, b, 8)
+            for floats in (1, 21, 50, 1 << 16):
+                x = cn.LaneBackend(8)
+                x.BLOCK_FLOATS = floats
+                np.testing.assert_array_equal(x.matmul(a, b), want)
+        finally:
+            if saved is None:
+                os.environ.pop("SEEML_CERTIFY_THREADS", None)
+            else:
+                os.environ["SEEML_CERTIFY_THREADS"] = saved
+
     def test_the_any_order_bound_bounds_every_schedule(self):
         rng = np.random.default_rng(2)
         benign = rng.standard_normal((64, 777))
