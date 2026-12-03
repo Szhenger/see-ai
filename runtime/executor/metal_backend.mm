@@ -219,9 +219,24 @@ constexpr uint32_t kGemmStagedGroup = 256;  // 8 simdgroups: 8 rows or columns
 // M <= 16: below this N a simdgroup per column (lanes striding K) beats a
 // thread per column; above it the per-thread form's coalesced B reads win.
 constexpr uint32_t kGemmColsPerThreadN = 4096;
-// A GEMM with any dimension at or below this takes a skinny kernel rather
-// than 64x64 tiles: an adapter's rank-8 factors, a K=8 product.
+// A GEMM with any dimension at or below this is a skinny shape — an
+// adapter's rank-r factors, a K=r product: what the low-rank fold may take
+// as its rank-r instruction, and what it, the store-drop rule and the
+// relaxed family refuse as a base.
 constexpr uint32_t kGemmSkinnyDim = 16;
+// ... and at or below THIS it takes a skinny kernel rather than 64x64
+// tiles. The skinny kernels are built for rank 8 (F7 #138 step 3: eight
+// register accumulators, the 8-wide B row as two vectors); from 9 to 16
+// they run their generic form, sixteen clamped accumulators whatever the
+// width, and lose to the tile kernels. Measured on an Apple M5 on battery
+// (2026-12-03), old limit against new: a SmolLM-135M step at rank 12,
+// 256 -> 231 ms; at rank 16, 274 -> 230 ms (266 -> 233 ms in the runner,
+// where the fold is on); at rank 24, 238 -> 232 ms; at rank 8, 228 -> 223
+// to 237 ms with an identical arena hash. Rank 8 and below dispatch
+// exactly as before; the sixteen-wide generic forms stay in the kernels,
+// unreached. The fold still changes no bits at rank 16: fused and unfused
+// runner runs leave the same checkpoint.
+constexpr uint32_t kGemmSkinnyKernelDim = 8;
 // Split-K: a tiled GEMM with fewer output tiles than this splits K across
 // threadgroup z (partials summed in a fixed order) so ten GPU cores stay
 // fed; splits never exceed kGemmMaxSplits nor leave a split below
@@ -1128,7 +1143,7 @@ void MetalBackend::DispatchGemm(Pipe pipe, KArgs a, bool at, bool bt,
   if (a.off[1] % (4 * b_elem) == 0 && a.ldb % 4 == 0 && a.bs[2] % 4 == 0 &&
       a.bs[3] % 4 == 0)
     a.flags |= 32u;
-  if (a.k <= kGemmSkinnyDim) {
+  if (a.k <= kGemmSkinnyKernelDim) {
     // Four outputs per thread (F7 step 3); flag 4096 = C and the addend
     // move as 16-byte vectors.
     if (a.off[2] % 16 == 0 && a.ldc % 4 == 0 && a.n % 4 == 0 &&
@@ -1139,7 +1154,7 @@ void MetalBackend::DispatchGemm(Pipe pipe, KArgs a, bool at, bool bt,
              a.batch * a.m * ((a.n + 3) / 4), kElementwiseGroup);
     return;
   }
-  if (a.n <= kGemmSkinnyDim) {
+  if (a.n <= kGemmSkinnyKernelDim) {
     if (at)  // A[k, m] with the lanes striding k: stage it (F7 step 3)
       Dispatch(static_cast<Pipe>(pipe + kGemmRowsTg), a,
                a.batch * ((a.m + 7) / 8) * kGemmStagedGroup, kGemmStagedGroup);
@@ -1151,7 +1166,7 @@ void MetalBackend::DispatchGemm(Pipe pipe, KArgs a, bool at, bool bt,
                kElementwiseGroup);
     return;
   }
-  if (a.m <= kGemmSkinnyDim) {
+  if (a.m <= kGemmSkinnyKernelDim) {
     if (a.n >= kGemmColsPerThreadN)
       Dispatch(static_cast<Pipe>(pipe + kGemmCols), a, a.batch * a.n,
                kElementwiseGroup);
