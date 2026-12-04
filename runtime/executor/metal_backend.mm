@@ -244,11 +244,30 @@ constexpr uint32_t kGemmSkinnyKernelDim = 8;
 constexpr uint32_t kGemmTargetTiles = 256;
 constexpr uint32_t kGemmMaxSplits = 16;
 constexpr uint32_t kGemmMinSplitK = 512;
+// A very long K splits regardless of the tile count, a split per 4,096 of
+// K, and past kGemmMaxSplits: the tile kernel slows as the K one
+// threadgroup reduces over grows. The cap of 16 left a vocabulary-wide
+// product (K = 151,936 wants 37) in splits of 9,496. Measured 2026-12-04
+// on an Apple M5 on battery, Qwen2.5-0.5B's 512 x 896 x 151,936 product in
+// the plan: 88-97 ms at 16 splits, 76 ms at 37, and the step 2.6 % shorter
+// (runner medians 677 -> 659 ms, n = 3). Alone in a command buffer the
+// product read 82 ms and 47.5 ms; the difference from its in-plan time is
+// not explained. Only K >= 69,632 asks for more than 16, so every shorter
+// product splits as before; the workspace the extra splits need is
+// bounded.
+constexpr uint32_t kGemmLongSplitK = 4096;
+constexpr uint32_t kGemmMaxLongSplits = 64;
+constexpr uint64_t kGemmSplitWsBytesMax = uint64_t{128} << 20;
 
-uint32_t SplitsFor(uint32_t tiles, uint32_t k) {
+uint32_t SplitsFor(uint32_t tiles, uint32_t k, uint64_t out_bytes) {
   uint32_t splits = (kGemmTargetTiles + tiles - 1) / tiles;
-  splits = std::max(splits, k / 4096);  // a very long K splits regardless
+  splits = std::max(splits, k / kGemmLongSplitK);
   splits = std::min(splits, kGemmMaxSplits);
+  // The long-K term alone may pass the cap, while its workspace fits.
+  const uint64_t fit = out_bytes ? kGemmSplitWsBytesMax / out_bytes : 0;
+  const uint32_t longs = static_cast<uint32_t>(std::min<uint64_t>(
+      std::min(k / kGemmLongSplitK, kGemmMaxLongSplits), fit));
+  splits = std::max(splits, longs);
   splits = std::min(splits, std::max(1u, k / kGemmMinSplitK));
   return std::max(splits, 1u);
 }
@@ -1186,7 +1205,10 @@ void MetalBackend::DispatchGemm(Pipe pipe, KArgs a, bool at, bool bt,
   // the split-K policy would take; this keeps the dispatch right if the
   // two ever disagree.
   const bool lowrank = pipe == kPGemmNNLR || pipe == kPGemmNNQ8LR;
-  const uint32_t splits = a.batch > 1 || lowrank ? 1 : SplitsFor(gx * gy, a.k);
+  const uint32_t splits =
+      a.batch > 1 || lowrank
+          ? 1
+          : SplitsFor(gx * gy, a.k, uint64_t{a.m} * a.n * sizeof(float));
   a.pad0 = splits;
   if (splits > 1) {
     const uint64_t need = uint64_t{splits} * a.m * a.n * sizeof(float);
@@ -1317,7 +1339,7 @@ const MetalBackend::FusionPlan& MetalBackend::PlanLowRank(
       continue;
     if (SplitsFor(((bn + kGemmTile - 1) / kGemmTile) *
                       ((bm + kGemmTile - 1) / kGemmTile),
-                  bk) != 1)
+                  bk, uint64_t{bm} * bn * sizeof(float)) != 1)
       continue;
     if ((base.flags & up::kFlagRelaxed) && relaxed_) {
       // EncodeRelaxedGemm takes every non-skinny relaxed GEMM whose alpha
