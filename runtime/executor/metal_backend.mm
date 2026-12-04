@@ -197,13 +197,30 @@ enum RxPipe : int {
   kRxNTBF16,
   kRxNNF32,
   kRxNTF32,
+  kRxFin,
   kRxPipeCount
 };
 const char* const kRxPipeNames[kRxPipeCount] = {
     "k_to_bf16",         "k_gemm_rx_nn_q8",   "k_gemm_rx_nt_q8",
     "k_gemm_rx_nn_bf16", "k_gemm_rx_nt_bf16", "k_gemm_rx_nn_f32",
-    "k_gemm_rx_nt_f32"};
+    "k_gemm_rx_nt_f32",  "k_gemm_rx_fin"};
 constexpr uint32_t kRxTileM = 64, kRxTileN = 32, kRxThreads = 128;
+// Relaxed split-K: a relaxed GEMM whose inner dimension is at least two
+// slabs runs a slab of K per threadgroup z and a finish kernel, as the
+// exact tiles do (SplitsFor) — the tensor op, like them, slows as the K
+// one threadgroup reduces over grows. The workspace (slabs x M x N floats)
+// is bounded at 128 MiB (the sweep below saw nothing past it); a product
+// that would exceed the bound takes longer slabs. Like the exact split's
+// workspace and the bf16 scratch, the buffer is private device memory
+// outside the arena: the working-set check at Bind does not count it.
+// The slab is a sweep on an Apple M5 on battery (2026-12-04, bf16 weights,
+// one product a command buffer, against no split): 512 x 896 x 151,936,
+// 97-118 ms -> 44 ms at 4,096, 35 ms at 2,048 and at about 1,100; 512 x
+// 896 x 4,864, 1.16 ms -> 0.89 ms at 1,024, unchanged at 2,048; 512 x 896
+// x 38,912, 17.5 -> 8.0 ms.
+// A product shorter than two slabs dispatches exactly as before.
+constexpr uint32_t kRxSlabK = 1024;
+constexpr uint64_t kRxSplitWsBytesMax = uint64_t{128} << 20;
 
 constexpr uint32_t kElementwiseGroup = 256;
 constexpr uint32_t kGemmTile = 64;
@@ -1538,12 +1555,48 @@ bool MetalBackend::EncodeRelaxedGemm(up::OpCode op,
                                              kElementwiseGroup,
                                          1, 1)
        threadsPerThreadgroup:MTLSizeMake(kElementwiseGroup, 1, 1)];
+  // Slabs of K, when the product is long enough to have two: slab length a
+  // multiple of 16, at least kRxSlabK and long enough for the workspace
+  // bound; every slab non-empty.
+  uint32_t slab = kRxSlabK, slabs = 1;
+  if (a.k >= 2 * slab) {
+    const uint64_t per = uint64_t{a.m} * a.n * sizeof(float);
+    const uint64_t most = std::max<uint64_t>(1, kRxSplitWsBytesMax / per);
+    slabs = (a.k + slab - 1) / slab;
+    if (slabs > most) {
+      slab =
+          static_cast<uint32_t>(((a.k + most - 1) / most + 15) & ~uint64_t{15});
+      slabs = (a.k + slab - 1) / slab;
+    }
+    const uint64_t need_ws = slabs * per;
+    if (slabs > 1 && need_ws > splitk_ws_bytes_) {
+      const uint64_t bytes =
+          std::max(need_ws, std::max<uint64_t>(splitk_ws_bytes_ * 2, 1 << 20));
+      splitk_ws_ = [device_ newBufferWithLength:bytes
+                                        options:MTLResourceStorageModePrivate];
+      splitk_ws_bytes_ = splitk_ws_ ? bytes : 0;
+      if (!splitk_ws_) slabs = 1;  // no workspace: unsplit, never wrong
+    }
+  }
+  a.pad0 = slabs;
+  a.pad1 = slabs > 1 ? slab : 0;
+  if (slabs > 1) [enc_ setBuffer:splitk_ws_ offset:0 atIndex:4];
   NoteDispatchName(kRxPipeNames[pipe]);
   [enc_ setComputePipelineState:rx_pipes_[pipe]];
   [enc_ setBytes:&a length:sizeof(a) atIndex:2];
   [enc_ dispatchThreadgroups:MTLSizeMake((a.n + kRxTileN - 1) / kRxTileN,
-                                         (a.m + kRxTileM - 1) / kRxTileM, 1)
+                                         (a.m + kRxTileM - 1) / kRxTileM, slabs)
        threadsPerThreadgroup:MTLSizeMake(kRxThreads, 1, 1)];
+  if (slabs > 1) {
+    NoteDispatchName(kRxPipeNames[kRxFin]);
+    [enc_ setComputePipelineState:rx_pipes_[kRxFin]];
+    [enc_ setBytes:&a length:sizeof(a) atIndex:2];
+    const uint64_t elems_c = uint64_t{a.m} * a.n;
+    [enc_ dispatchThreadgroups:MTLSizeMake((elems_c + kElementwiseGroup - 1) /
+                                               kElementwiseGroup,
+                                           1, 1)
+         threadsPerThreadgroup:MTLSizeMake(kElementwiseGroup, 1, 1)];
+  }
   ++relaxed_executions_;
   return true;
 }
