@@ -650,26 +650,40 @@ TEST(MetalBackend, GemmShapesMatchCpuOnEveryKernelPath) {
     const char* path;
   };
   // Each shape selects a different GPU kernel: the tiled kernel on a
-  // ragged edge, its split-K form (few tiles, long K), the K<=16 per-
-  // element form, the N<=16 simdgroup-per-row form, the M<=16 simdgroup-
+  // ragged edge, its split-K form (few tiles, long K), the K<=8 per-
+  // element form, the N<=8 simdgroup-per-row form, the M<=8 simdgroup-
   // per-column form and its wide-N per-thread form.
   const Shape shapes[] = {
       {64, 64, 64, "tiled, exact tiles"},
       {100, 70, 50, "tiled, ragged"},
       {129, 65, 33, "tiled, ragged + odd K"},
       {200, 300, 4100, "tiled, split-K"},
-      {512, 576, 8, "K<=16 per element"},
-      {512, 8, 576, "N<=16 simdgroup rows"},
-      {8, 576, 512, "M<=16 simdgroup columns"},
-      {8, 4200, 64, "M<=16 per-thread columns"},
+      {512, 576, 8, "K<=8 per element"},
+      {512, 8, 576, "N<=8 simdgroup rows"},
+      {8, 576, 512, "M<=8 simdgroup columns"},
+      {8, 4200, 64, "M<=8 per-thread columns"},
       {33, 17, 20, "tiled, tiny ragged"},
       // F7 step 3: the four-output small form's ragged tail (N % 4 != 0)
       // and scalar write-back, the 8-accumulator rows form below rank 8
       // (N < 8: clamped columns, the vector B path refused), and the
       // staged columns form's clamp (M < 8).
-      {100, 70, 8, "K<=16, ragged N"},
+      {100, 70, 8, "K<=8, ragged N"},
       {512, 5, 576, "N<8 simdgroup rows (staged for tn)"},
       {5, 576, 512, "M<8 simdgroup columns (staged for nn/tn)"},
+      // A dimension of 9 to 16 — an adapter of rank 12 or 16 — takes the
+      // tile kernels (kGemmSkinnyKernelDim, 2026-12-03: the skinny forms
+      // are built for rank 8 and ran their sixteen-accumulator generic form
+      // from 9 up, slower than the tiles). Each of K, N and M at 9, 12 and
+      // 16, with the split-K form a thin output brings, one tile wide or
+      // tall, and a wide N.
+      {512, 576, 16, "K=16 on the tiles"},
+      {512, 576, 9, "K=9 on the tiles"},
+      {100, 70, 12, "K=12, ragged N"},
+      {512, 16, 576, "N=16 on the tiles (one tile wide, split-K)"},
+      {512, 12, 576, "N=12 on the tiles"},
+      {16, 576, 512, "M=16 on the tiles (one tile tall, split-K)"},
+      {9, 576, 512, "M=9 on the tiles"},
+      {16, 4200, 64, "M=16, wide N"},
   };
   enum Kind { kF32, kQ8, kBF16 };
   struct Variant {
