@@ -741,6 +741,13 @@ TEST(MetalBackend, GemmShapesMatchCpuOnEveryKernelPath) {
       // Twice per case: operands at 16-byte-aligned offsets (the vector
       // load path) and at 4-byte offsets (the scalar path).
       for (uint32_t skew : {0u, 4u}) {
+        // The very long K runs each kernel and weight form once: its
+        // addend, alpha and unaligned cases are the finish kernel's and
+        // the loads', covered at 4,100 (the sanitizer run on CI's
+        // software GPU took 1.5 minutes longer with all 36).
+        if (sh.k > 65536 &&
+            (skew != 0 || (v.flags & kFlagGemmAddend) || v.alpha != 1.0f))
+          continue;
         const size_t a_elems = size_t{sh.m} * sh.k,
                      b_elems = size_t{sh.k} * sh.n;
         const size_t c_elems = size_t{sh.m} * sh.n;
