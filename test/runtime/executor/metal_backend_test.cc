@@ -684,6 +684,9 @@ TEST(MetalBackend, GemmShapesMatchCpuOnEveryKernelPath) {
       {16, 576, 512, "M=16 on the tiles (one tile tall, split-K)"},
       {9, 576, 512, "M=9 on the tiles"},
       {16, 4200, 64, "M=16, wide N"},
+      // A very long K takes a split per 4,096 past the cap of sixteen
+      // (kGemmMaxLongSplits, 2026-12-04): seventeen here, the last ragged.
+      {70, 100, 73000, "tiled, seventeen splits of a very long K"},
   };
   enum Kind { kF32, kQ8, kBF16 };
   struct Variant {
@@ -738,6 +741,13 @@ TEST(MetalBackend, GemmShapesMatchCpuOnEveryKernelPath) {
       // Twice per case: operands at 16-byte-aligned offsets (the vector
       // load path) and at 4-byte offsets (the scalar path).
       for (uint32_t skew : {0u, 4u}) {
+        // The very long K runs each kernel and weight form once: its
+        // addend, alpha and unaligned cases are the finish kernel's and
+        // the loads', covered at 4,100 (the sanitizer run on CI's
+        // software GPU took 1.5 minutes longer with all 36).
+        if (sh.k > 65536 &&
+            (skew != 0 || (v.flags & kFlagGemmAddend) || v.alpha != 1.0f))
+          continue;
         const size_t a_elems = size_t{sh.m} * sh.k,
                      b_elems = size_t{sh.k} * sh.n;
         const size_t c_elems = size_t{sh.m} * sh.n;
@@ -798,8 +808,11 @@ TEST(MetalBackend, GemmShapesMatchCpuOnEveryKernelPath) {
             std::string(v.name) + " " + sh.path + " " + std::to_string(sh.m) +
             "x" + std::to_string(sh.n) + "x" + std::to_string(sh.k) +
             (skew ? " (scalar path)" : " (vector path)");
-        // f32 sums of up to 4100 unit products in different orders.
-        ExpectRangeClose(what.c_str(), *twin, c_off / 4, c_elems, 2e-4, 2e-4);
+        // f32 sums of unit products in different orders: the floor is for
+        // K up to 4,100 and grows with K past it (the 73,000-long sums
+        // differ by up to 7e-4; a dropped split by tens).
+        const double floor = 2e-4 * std::max(1.0, sh.k / 4100.0);
+        ExpectRangeClose(what.c_str(), *twin, c_off / 4, c_elems, 2e-4, floor);
       }
     }
   }
