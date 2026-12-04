@@ -400,7 +400,11 @@ def performance_cores():
     """An Apple-silicon host's performance-core count, or None where the
     host does not say (another OS, no sysctl) or has one kind of core
     (hw.nperflevels below two — an Intel Mac, where the first level would
-    be every core it has)."""
+    be every core it has).
+
+    "Performance" is the host's top tier, hw.perflevel0, under whatever
+    name it has (the M5 of `matmul_workers` calls it "Super", over an
+    "Efficiency" tier); what the tier below it is, is not read."""
     if sys.platform != "darwin":
         return None
     try:
@@ -444,7 +448,10 @@ def matmul_workers():
     1,011 s at eight, one run each). Nothing was measured off Apple
     silicon, so the rule there is unchanged; and nothing past eight
     workers, so a host with more performance cores than that keeps the
-    eight it had."""
+    eight it had. Two cases take the new count unmeasured: a host whose
+    second tier is not efficiency cores (the count is the top tier's,
+    whatever is below it — `performance_cores`), and an interpreter
+    running without the lock, where there is none to hand over."""
     try:
         asked = int(os.environ.get("SEEML_CERTIFY_THREADS", "0"))
     except ValueError:

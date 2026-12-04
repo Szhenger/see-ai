@@ -1,7 +1,8 @@
 """Tests for tool/certify_numerics.py, the relaxed-reduction certifier
 (P3, #77).
 
-  stdlib   what a certificate binds to and how verification fails closed;
+  stdlib   what a certificate binds to and how verification fails closed,
+           and how many threads the relaxed arm's products take;
   numpy    the relaxed model itself: the lane reduction is the schedule it
            claims to be, and the any-order bound really bounds it — on
            benign operands and on catastrophic cancellation alike;
@@ -508,6 +509,100 @@ class CertificateTest(unittest.TestCase):
         self.assertFalse(os.path.exists(attest))
 
 
+class WorkerCountTest(unittest.TestCase):
+    # Apart from RelaxedModelTest, whose NumPy guard would skip it: the
+    # count is standard library alone, so the bare-interpreter jobs (the
+    # 3.9 floor among them) hold it too.
+    def test_the_worker_count_is_the_override_then_the_host(self):
+        # SEEML_CERTIFY_THREADS wins; without it an Apple-silicon host's
+        # performance cores (2026-12-04), and where the host does not say
+        # — another OS, no sysctl, a reply that is not two counts, one
+        # kind of core — its cores, as before. Eight at most either way,
+        # never more cores than the interpreter counts, and the host is
+        # asked once a process, not once a product.
+        saved = os.environ.get("SEEML_CERTIFY_THREADS")
+        probe, spawn = cn.performance_cores, cn.subprocess.run
+        cpu_count, host = os.cpu_count, sys.platform
+        asked = []
+
+        def a_host(cores, performance):
+            def stub():
+                asked.append(performance)
+                return performance
+
+            os.cpu_count = lambda: cores
+            cn.performance_cores = stub
+            cn.host_workers.cache_clear()
+
+        try:
+            a_host(10, 4)
+            os.environ["SEEML_CERTIFY_THREADS"] = "3"
+            self.assertEqual(cn.matmul_workers(), 3)
+            self.assertEqual(asked, [])
+            for junk in ("0", "-2", "many"):
+                os.environ["SEEML_CERTIFY_THREADS"] = junk
+                self.assertEqual(cn.matmul_workers(), 4)
+            os.environ.pop("SEEML_CERTIFY_THREADS")
+            self.assertEqual(cn.matmul_workers(), 4)
+            self.assertEqual(asked, [4])  # four readings, one question
+            for cores, performance, want in (
+                    (10, None, 8), (4, None, 4), (None, None, 1),
+                    (24, 16, 8), (2, 4, 2)):
+                a_host(cores, performance)
+                self.assertEqual(cn.matmul_workers(), want,
+                                 str((cores, performance)))
+            cn.performance_cores = probe
+            spawned = []
+
+            class Reply:
+                def __init__(self, stdout):
+                    self.stdout = stdout
+
+            def says(stdout):
+                def run(argv, **kwargs):
+                    spawned.append((argv, kwargs.get("timeout")))
+                    return Reply(stdout)
+
+                return run
+
+            def missing(*args, **kwargs):
+                raise FileNotFoundError("sysctl")
+
+            def hung(*args, **kwargs):
+                raise subprocess.TimeoutExpired("sysctl", 5)
+
+            sys.platform = "linux"
+            cn.subprocess.run = says("2\n4\n")
+            self.assertIsNone(cn.performance_cores())
+            self.assertEqual(spawned, [])  # another OS is not asked
+            sys.platform = "darwin"
+            self.assertEqual(cn.performance_cores(), 4)
+            # The question itself, which every reply above and below is
+            # stubbed past: both counts by name, values only, and a bound
+            # on the wait. A misspelt name is an empty reply — "the host
+            # does not say", the old rule, with no test the wiser.
+            (argv, timeout), = spawned
+            self.assertEqual(argv, ["/usr/sbin/sysctl", "-n",
+                                    "hw.nperflevels",
+                                    "hw.perflevel0.physicalcpu"])
+            self.assertTrue(timeout and timeout > 0, "no bound on the wait")
+            for reply in ("", "4\n", "1\n8\n", "2\n0\n", "2\n4\n6\n",
+                          "unknown oid\n"):
+                cn.subprocess.run = says(reply)
+                self.assertIsNone(cn.performance_cores(), repr(reply))
+            for failure in (missing, hung):
+                cn.subprocess.run = failure
+                self.assertIsNone(cn.performance_cores())
+        finally:
+            cn.performance_cores, cn.subprocess.run = probe, spawn
+            os.cpu_count, sys.platform = cpu_count, host
+            cn.host_workers.cache_clear()
+            if saved is None:
+                os.environ.pop("SEEML_CERTIFY_THREADS", None)
+            else:
+                os.environ["SEEML_CERTIFY_THREADS"] = saved
+
+
 @unittest.skipIf(np is None, "NumPy not installed")
 class RelaxedModelTest(unittest.TestCase):
     def test_the_lane_sum_is_the_schedule_it_claims(self):
@@ -570,77 +665,6 @@ class RelaxedModelTest(unittest.TestCase):
                 x.BLOCK_FLOATS = floats
                 np.testing.assert_array_equal(x.matmul(a, b), want)
         finally:
-            if saved is None:
-                os.environ.pop("SEEML_CERTIFY_THREADS", None)
-            else:
-                os.environ["SEEML_CERTIFY_THREADS"] = saved
-
-    def test_the_worker_count_is_the_override_then_the_host(self):
-        # SEEML_CERTIFY_THREADS wins; without it an Apple-silicon host's
-        # performance cores (2026-12-04), and where the host does not say
-        # — another OS, no sysctl, a reply that is not two counts, one
-        # kind of core — its cores, as before. Eight at most either way,
-        # never more cores than the interpreter counts, and the host is
-        # asked once a process, not once a product.
-        saved = os.environ.get("SEEML_CERTIFY_THREADS")
-        probe, spawn = cn.performance_cores, cn.subprocess.run
-        cpu_count, host = os.cpu_count, sys.platform
-        asked = []
-
-        def a_host(cores, performance):
-            def stub():
-                asked.append(performance)
-                return performance
-
-            os.cpu_count = lambda: cores
-            cn.performance_cores = stub
-            cn.host_workers.cache_clear()
-
-        try:
-            a_host(10, 4)
-            os.environ["SEEML_CERTIFY_THREADS"] = "3"
-            self.assertEqual(cn.matmul_workers(), 3)
-            self.assertEqual(asked, [])
-            for junk in ("0", "-2", "many"):
-                os.environ["SEEML_CERTIFY_THREADS"] = junk
-                self.assertEqual(cn.matmul_workers(), 4)
-            os.environ.pop("SEEML_CERTIFY_THREADS")
-            self.assertEqual(cn.matmul_workers(), 4)
-            self.assertEqual(asked, [4])  # four readings, one question
-            for cores, performance, want in (
-                    (10, None, 8), (4, None, 4), (None, None, 1),
-                    (24, 16, 8), (2, 4, 2)):
-                a_host(cores, performance)
-                self.assertEqual(cn.matmul_workers(), want,
-                                 str((cores, performance)))
-            cn.performance_cores = probe
-
-            class Reply:
-                def __init__(self, stdout):
-                    self.stdout = stdout
-
-            def missing(*args, **kwargs):
-                raise FileNotFoundError("sysctl")
-
-            def hung(*args, **kwargs):
-                raise subprocess.TimeoutExpired("sysctl", 5)
-
-            sys.platform = "linux"
-            cn.subprocess.run = lambda *a, **k: Reply("2\n4\n")
-            self.assertIsNone(cn.performance_cores())
-            sys.platform = "darwin"
-            self.assertEqual(cn.performance_cores(), 4)
-            for reply in ("", "4\n", "1\n8\n", "2\n0\n", "2\n4\n6\n",
-                          "unknown oid\n"):
-                cn.subprocess.run = lambda *a, _r=reply, **k: Reply(_r)
-                self.assertIsNone(cn.performance_cores(), repr(reply))
-            for failure in (missing, hung):
-                cn.subprocess.run = failure
-                self.assertIsNone(cn.performance_cores())
-        finally:
-            cn.performance_cores, cn.subprocess.run = probe, spawn
-            os.cpu_count, sys.platform = cpu_count, host
-            cn.host_workers.cache_clear()
             if saved is None:
                 os.environ.pop("SEEML_CERTIFY_THREADS", None)
             else:
