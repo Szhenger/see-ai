@@ -197,13 +197,30 @@ enum RxPipe : int {
   kRxNTBF16,
   kRxNNF32,
   kRxNTF32,
+  kRxFin,
   kRxPipeCount
 };
 const char* const kRxPipeNames[kRxPipeCount] = {
     "k_to_bf16",         "k_gemm_rx_nn_q8",   "k_gemm_rx_nt_q8",
     "k_gemm_rx_nn_bf16", "k_gemm_rx_nt_bf16", "k_gemm_rx_nn_f32",
-    "k_gemm_rx_nt_f32"};
+    "k_gemm_rx_nt_f32",  "k_gemm_rx_fin"};
 constexpr uint32_t kRxTileM = 64, kRxTileN = 32, kRxThreads = 128;
+// Relaxed split-K: a relaxed GEMM whose inner dimension is at least two
+// slabs runs a slab of K per threadgroup z and a finish kernel, as the
+// exact tiles do (SplitsFor) — the tensor op, like them, slows as the K
+// one threadgroup reduces over grows. The workspace (slabs x M x N floats)
+// is bounded at 128 MiB (the sweep below saw nothing past it); a product
+// that would exceed the bound takes longer slabs. Like the exact split's
+// workspace and the bf16 scratch, the buffer is private device memory
+// outside the arena: the working-set check at Bind does not count it.
+// The slab is a sweep on an Apple M5 on battery (2026-12-04, bf16 weights,
+// one product a command buffer, against no split): 512 x 896 x 151,936,
+// 97-118 ms -> 44 ms at 4,096, 35 ms at 2,048 and at about 1,100; 512 x
+// 896 x 4,864, 1.16 ms -> 0.89 ms at 1,024, unchanged at 2,048; 512 x 896
+// x 38,912, 17.5 -> 8.0 ms.
+// A product shorter than two slabs dispatches exactly as before.
+constexpr uint32_t kRxSlabK = 1024;
+constexpr uint64_t kRxSplitWsBytesMax = uint64_t{128} << 20;
 
 constexpr uint32_t kElementwiseGroup = 256;
 constexpr uint32_t kGemmTile = 64;
@@ -244,11 +261,30 @@ constexpr uint32_t kGemmSkinnyKernelDim = 8;
 constexpr uint32_t kGemmTargetTiles = 256;
 constexpr uint32_t kGemmMaxSplits = 16;
 constexpr uint32_t kGemmMinSplitK = 512;
+// A very long K splits regardless of the tile count, a split per 4,096 of
+// K, and past kGemmMaxSplits: the tile kernel slows as the K one
+// threadgroup reduces over grows. The cap of 16 left a vocabulary-wide
+// product (K = 151,936 wants 37) in splits of 9,496. Measured 2026-12-04
+// on an Apple M5 on battery, Qwen2.5-0.5B's 512 x 896 x 151,936 product in
+// the plan: 88-97 ms at 16 splits, 76 ms at 37, and the step 2.6 % shorter
+// (runner medians 677 -> 659 ms, n = 3). Alone in a command buffer the
+// product read 82 ms and 47.5 ms; the difference from its in-plan time is
+// not explained. Only K >= 69,632 asks for more than 16, so every shorter
+// product splits as before; the workspace the extra splits need is
+// bounded.
+constexpr uint32_t kGemmLongSplitK = 4096;
+constexpr uint32_t kGemmMaxLongSplits = 64;
+constexpr uint64_t kGemmSplitWsBytesMax = uint64_t{128} << 20;
 
-uint32_t SplitsFor(uint32_t tiles, uint32_t k) {
+uint32_t SplitsFor(uint32_t tiles, uint32_t k, uint64_t out_bytes) {
   uint32_t splits = (kGemmTargetTiles + tiles - 1) / tiles;
-  splits = std::max(splits, k / 4096);  // a very long K splits regardless
+  splits = std::max(splits, k / kGemmLongSplitK);
   splits = std::min(splits, kGemmMaxSplits);
+  // The long-K term alone may pass the cap, while its workspace fits.
+  const uint64_t fit = out_bytes ? kGemmSplitWsBytesMax / out_bytes : 0;
+  const uint32_t longs = static_cast<uint32_t>(std::min<uint64_t>(
+      std::min(k / kGemmLongSplitK, kGemmMaxLongSplits), fit));
+  splits = std::max(splits, longs);
   splits = std::min(splits, std::max(1u, k / kGemmMinSplitK));
   return std::max(splits, 1u);
 }
@@ -1186,7 +1222,10 @@ void MetalBackend::DispatchGemm(Pipe pipe, KArgs a, bool at, bool bt,
   // the split-K policy would take; this keeps the dispatch right if the
   // two ever disagree.
   const bool lowrank = pipe == kPGemmNNLR || pipe == kPGemmNNQ8LR;
-  const uint32_t splits = a.batch > 1 || lowrank ? 1 : SplitsFor(gx * gy, a.k);
+  const uint32_t splits =
+      a.batch > 1 || lowrank
+          ? 1
+          : SplitsFor(gx * gy, a.k, uint64_t{a.m} * a.n * sizeof(float));
   a.pad0 = splits;
   if (splits > 1) {
     const uint64_t need = uint64_t{splits} * a.m * a.n * sizeof(float);
@@ -1317,7 +1356,7 @@ const MetalBackend::FusionPlan& MetalBackend::PlanLowRank(
       continue;
     if (SplitsFor(((bn + kGemmTile - 1) / kGemmTile) *
                       ((bm + kGemmTile - 1) / kGemmTile),
-                  bk) != 1)
+                  bk, uint64_t{bm} * bn * sizeof(float)) != 1)
       continue;
     if ((base.flags & up::kFlagRelaxed) && relaxed_) {
       // EncodeRelaxedGemm takes every non-skinny relaxed GEMM whose alpha
@@ -1538,12 +1577,48 @@ bool MetalBackend::EncodeRelaxedGemm(up::OpCode op,
                                              kElementwiseGroup,
                                          1, 1)
        threadsPerThreadgroup:MTLSizeMake(kElementwiseGroup, 1, 1)];
+  // Slabs of K, when the product is long enough to have two: slab length a
+  // multiple of 16, at least kRxSlabK and long enough for the workspace
+  // bound; every slab non-empty.
+  uint32_t slab = kRxSlabK, slabs = 1;
+  if (a.k >= 2 * slab) {
+    const uint64_t per = uint64_t{a.m} * a.n * sizeof(float);
+    const uint64_t most = std::max<uint64_t>(1, kRxSplitWsBytesMax / per);
+    slabs = (a.k + slab - 1) / slab;
+    if (slabs > most) {
+      slab =
+          static_cast<uint32_t>(((a.k + most - 1) / most + 15) & ~uint64_t{15});
+      slabs = (a.k + slab - 1) / slab;
+    }
+    const uint64_t need_ws = slabs * per;
+    if (slabs > 1 && need_ws > splitk_ws_bytes_) {
+      const uint64_t bytes =
+          std::max(need_ws, std::max<uint64_t>(splitk_ws_bytes_ * 2, 1 << 20));
+      splitk_ws_ = [device_ newBufferWithLength:bytes
+                                        options:MTLResourceStorageModePrivate];
+      splitk_ws_bytes_ = splitk_ws_ ? bytes : 0;
+      if (!splitk_ws_) slabs = 1;  // no workspace: unsplit, never wrong
+    }
+  }
+  a.pad0 = slabs;
+  a.pad1 = slabs > 1 ? slab : 0;
+  if (slabs > 1) [enc_ setBuffer:splitk_ws_ offset:0 atIndex:4];
   NoteDispatchName(kRxPipeNames[pipe]);
   [enc_ setComputePipelineState:rx_pipes_[pipe]];
   [enc_ setBytes:&a length:sizeof(a) atIndex:2];
   [enc_ dispatchThreadgroups:MTLSizeMake((a.n + kRxTileN - 1) / kRxTileN,
-                                         (a.m + kRxTileM - 1) / kRxTileM, 1)
+                                         (a.m + kRxTileM - 1) / kRxTileM, slabs)
        threadsPerThreadgroup:MTLSizeMake(kRxThreads, 1, 1)];
+  if (slabs > 1) {
+    NoteDispatchName(kRxPipeNames[kRxFin]);
+    [enc_ setComputePipelineState:rx_pipes_[kRxFin]];
+    [enc_ setBytes:&a length:sizeof(a) atIndex:2];
+    const uint64_t elems_c = uint64_t{a.m} * a.n;
+    [enc_ dispatchThreadgroups:MTLSizeMake((elems_c + kElementwiseGroup - 1) /
+                                               kElementwiseGroup,
+                                           1, 1)
+         threadsPerThreadgroup:MTLSizeMake(kElementwiseGroup, 1, 1)];
+  }
   ++relaxed_executions_;
   return true;
 }

@@ -2755,7 +2755,8 @@ kernel void k_xent_masked_bwd(KSIG, device float* scratch [[buffer(3)]],
 // built the backend runs relaxed instructions on the exact kernels, which
 // every certificate admits.
 //
-// Two dispatches per GEMM. k_to_bf16 rounds A [M, K] (f32, leading
+// Two dispatches per GEMM, three when its K is split (the slab kernel's
+// header, below). k_to_bf16 rounds A [M, K] (f32, leading
 // dimension lda, at off[0]) to bfloat16 — round to nearest, ties to even,
 // the rounding tool/frontier_exec.py models — packed into the backend's
 // scratch (buffer 6); flag 512 first multiplies column k by the k-th scale
@@ -2799,22 +2800,36 @@ kernel void k_to_bf16(KSIG, device bfloat* bf [[buffer(6)]],
   bf[g] = to_bf16_rne(v);
 }
 
+// Split-K (p.pad0 = slabs > 1): threadgroup z owns the K slab
+// [z * p.pad1, min(K, (z + 1) * p.pad1)) — a view of both operands, not a
+// copy — and writes its raw f32 partial tile to the workspace (buffer 4) at
+// z * M * N; k_gemm_rx_fin sums the partials in slab order and applies the
+// epilogue. The tensor op's rate falls with the inner dimension a
+// threadgroup reduces over (measured 2026-12-04 on an M5, one 512 x 896
+// product: 3,700 GFLOP/s at K = 4,864, 2,100 at 38,912, 1,200 at 151,936),
+// exactly as the simdgroup kernels' does without their split.
 template <typename TB, bool NT>
 static inline void gemm_relaxed(device uchar* ar, device const uchar* ro,
                                 device const uchar* src, constant KArgs& p,
-                                device bfloat* abf, uint2 tg) {
+                                device bfloat* abf, device float* ws,
+                                uint3 tg) {
   constexpr auto desc = matmul2d_descriptor(
       64, 32, static_cast<int>(dynamic_extent), false, NT, false);
   matmul2d<desc, execution_simdgroups<4>> op;
+  const bool split = p.pad0 > 1u;
+  const uint k0 = split ? tg.z * p.pad1 : 0u;
+  const uint kn = split ? min(p.k - k0, p.pad1) : p.k;
+  const array<int, 2> astride = {1, (int)p.k};
   tensor<device bfloat, dextents<int, 2>, tensor_inline> ta(
-      abf, dextents<int, 2>((int)p.k, (int)p.m));
+      abf + k0, dextents<int, 2>((int)kn, (int)p.m), astride);
   device TB* b = (device TB*)(RBASE(1) + p.off[1]);
   // NN: B is [K, N] with leading dimension ldb (extents N, K); NT: [N, K]
   // (extents K, N). The contiguous axis strides 1, the other ldb.
   const array<int, 2> bstride = {1, (int)p.ldb};
   tensor<device TB, dextents<int, 2>, tensor_inline> tb(
-      b, NT ? dextents<int, 2>((int)p.k, (int)p.n)
-            : dextents<int, 2>((int)p.n, (int)p.k), bstride);
+      NT ? b + k0 : b + (ulong)k0 * p.ldb,
+      NT ? dextents<int, 2>((int)kn, (int)p.n)
+         : dextents<int, 2>((int)p.n, (int)kn), bstride);
   const uint m0 = tg.y * 64u, n0 = tg.x * 32u;
   auto ma = ta.slice(0, (int)m0);
   auto mb = NT ? tb.slice(0, (int)n0) : tb.slice((int)n0, 0);
@@ -2829,6 +2844,10 @@ static inline void gemm_relaxed(device uchar* ar, device const uchar* ro,
     auto idx = ct.get_multidimensional_index(i);
     const uint gn = n0 + (uint)idx[0], gm = m0 + (uint)idx[1];
     if (gm >= p.m || gn >= p.n) continue;
+    if (split) {  // the raw partial; k_gemm_rx_fin owns the epilogue
+      ws[(ulong)tg.z * p.m * p.n + (ulong)gm * p.n + gn] = ct[i];
+      continue;
+    }
     float v = ct[i] * p.f[0];
     if (p.flags & 128u) v *= RF(3)[gn];
     if (p.flags & 8u) v += RF(3)[gn];
@@ -2839,8 +2858,9 @@ static inline void gemm_relaxed(device uchar* ar, device const uchar* ro,
 }
 #define RX_KERNEL(NAME, TB, NT)                                              \
   kernel void NAME(KSIG, device bfloat* abf [[buffer(6)]],                   \
-                   uint2 tg [[threadgroup_position_in_grid]]) {              \
-    gemm_relaxed<TB, NT>(ar, ro, src, p, abf, tg);                           \
+                   device float* ws [[buffer(4)]],                           \
+                   uint3 tg [[threadgroup_position_in_grid]]) {              \
+    gemm_relaxed<TB, NT>(ar, ro, src, p, abf, ws, tg);                       \
   }
 RX_KERNEL(k_gemm_rx_nn_q8, int8_t, false)
 RX_KERNEL(k_gemm_rx_nt_q8, int8_t, true)
@@ -2848,6 +2868,23 @@ RX_KERNEL(k_gemm_rx_nn_bf16, bfloat, false)
 RX_KERNEL(k_gemm_rx_nt_bf16, bfloat, true)
 RX_KERNEL(k_gemm_rx_nn_f32, float, false)
 RX_KERNEL(k_gemm_rx_nt_f32, float, true)
+
+// The relaxed split-K finish: the slabs' partials summed in slab order,
+// then gemm_relaxed's epilogue, term for term.
+kernel void k_gemm_rx_fin(KSIG, device const float* ws [[buffer(4)]],
+                          uint g [[thread_position_in_grid]]) {
+  const uint total = p.m * p.n;
+  if (g >= total) return;
+  float v = 0.0f;
+  for (uint z = 0; z < p.pad0; ++z) v += ws[(ulong)z * total + g];
+  const uint gm = g / p.n, gn = g - gm * p.n;
+  v *= p.f[0];
+  if (p.flags & 128u) v *= RF(3)[gn];
+  if (p.flags & 8u) v += RF(3)[gn];
+  v = apply_act(v, p.flags & 3u);
+  if (p.flags & 1024u) v += RF(3)[gm * p.n + gn];
+  WF(2)[gm * p.ldc + gn] = v;
+}
 )msl";
 
 }  // namespace seeml::update_rt

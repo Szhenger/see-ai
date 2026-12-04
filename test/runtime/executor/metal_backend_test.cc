@@ -684,6 +684,9 @@ TEST(MetalBackend, GemmShapesMatchCpuOnEveryKernelPath) {
       {16, 576, 512, "M=16 on the tiles (one tile tall, split-K)"},
       {9, 576, 512, "M=9 on the tiles"},
       {16, 4200, 64, "M=16, wide N"},
+      // A very long K takes a split per 4,096 past the cap of sixteen
+      // (kGemmMaxLongSplits, 2026-12-04): seventeen here, the last ragged.
+      {70, 100, 73000, "tiled, seventeen splits of a very long K"},
   };
   enum Kind { kF32, kQ8, kBF16 };
   struct Variant {
@@ -738,6 +741,13 @@ TEST(MetalBackend, GemmShapesMatchCpuOnEveryKernelPath) {
       // Twice per case: operands at 16-byte-aligned offsets (the vector
       // load path) and at 4-byte offsets (the scalar path).
       for (uint32_t skew : {0u, 4u}) {
+        // The very long K runs each kernel and weight form once: its
+        // addend, alpha and unaligned cases are the finish kernel's and
+        // the loads', covered at 4,100 (the sanitizer run on CI's
+        // software GPU took 1.5 minutes longer with all 36).
+        if (sh.k > 65536 &&
+            (skew != 0 || (v.flags & kFlagGemmAddend) || v.alpha != 1.0f))
+          continue;
         const size_t a_elems = size_t{sh.m} * sh.k,
                      b_elems = size_t{sh.k} * sh.n;
         const size_t c_elems = size_t{sh.m} * sh.n;
@@ -798,8 +808,11 @@ TEST(MetalBackend, GemmShapesMatchCpuOnEveryKernelPath) {
             std::string(v.name) + " " + sh.path + " " + std::to_string(sh.m) +
             "x" + std::to_string(sh.n) + "x" + std::to_string(sh.k) +
             (skew ? " (scalar path)" : " (vector path)");
-        // f32 sums of up to 4100 unit products in different orders.
-        ExpectRangeClose(what.c_str(), *twin, c_off / 4, c_elems, 2e-4, 2e-4);
+        // f32 sums of unit products in different orders: the floor is for
+        // K up to 4,100 and grows with K past it (the 73,000-long sums
+        // differ by up to 7e-4; a dropped split by tens).
+        const double floor = 2e-4 * std::max(1.0, sh.k / 4100.0);
+        ExpectRangeClose(what.c_str(), *twin, c_off / 4, c_elems, 2e-4, floor);
       }
     }
   }
@@ -824,11 +837,13 @@ TEST(MetalBackend, RelaxedGemmsMatchCpuAtTheBf16Tolerance) {
   struct Shape {
     uint32_t m, n, k;
   };
-  const Shape shapes[] = {{64, 64, 64},
-                          {129, 65, 33},
-                          {200, 300, 4100},
-                          {512, 8, 576},
-                          {33, 17, 20}};
+  // {200, 300, 4100} is split-K on both families: five relaxed slabs of
+  // 1,024 with a last slab of four. The three after the skinny shape are
+  // the relaxed split's edges (2026-12-04): exactly two slabs, one element
+  // short of two (the unsplit dispatch), and a ragged third.
+  const Shape shapes[] = {{64, 64, 64},    {129, 65, 33}, {200, 300, 4100},
+                          {512, 8, 576},   {33, 17, 20},  {70, 100, 2048},
+                          {70, 100, 2047}, {65, 33, 3001}};
   enum Kind { kF32, kQ8, kBF16 };
   struct Variant {
     OpCode op;
@@ -953,6 +968,76 @@ TEST(MetalBackend, RelaxedGemmsMatchCpuAtTheBf16Tolerance) {
     ReportSkip(__FILE__, __LINE__,
                "no Metal 4 tensor-op library on this GPU: the relaxed GEMM "
                "kernels did not run (their exact fallback was compared)");
+}
+
+TEST(MetalBackend, TheRelaxedSplitIsTheProductOfTheRoundedOperands) {
+  // Relaxed split-K (2026-12-04): a relaxed GEMM of two K slabs or more runs
+  // a slab per threadgroup z and a finish kernel. Here against the product
+  // it must be — f64 over the bf16-rounded activation and the stored bf16
+  // weight — far inside the certificate's 2^-7: an order of summation moves
+  // an f32 sum of 4,864 unit products by parts in 10^7 (measured 2.5e-7
+  // split, 1.3e-6 unsplit), a slab read at the wrong offset by its own size.
+  // NN and NT, a ragged last slab, an odd row and column count.
+  if (Skip()) return;
+  {
+    auto probe = CreateMetalBackend();
+    ASSERT_OK(probe);
+    if ((*probe)->device().find("relaxed GEMMs on tensor ops") ==
+        std::string::npos)
+      return;  // the exact kernels serve: nothing relaxed to split
+  }
+  struct Shape {
+    uint32_t m, n, k;
+  };
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
+  auto rne = [](float v) {  // bf16, round to nearest even (finite inputs)
+    uint32_t u = std::bit_cast<uint32_t>(v);
+    u = u + 0x7FFFu + ((u >> 16) & 1u);
+    return std::bit_cast<float>(u & 0xFFFF0000u);
+  };
+  for (const Shape& sh : {Shape{70, 100, 4864}, Shape{65, 33, 2500}}) {
+    for (const bool nt : {false, true}) {
+      const size_t a_elems = size_t{sh.m} * sh.k, b_elems = size_t{sh.n} * sh.k;
+      const uint64_t c_off = 64 * ((a_elems * 4 + 63) / 64);
+      std::vector<float> arena((c_off + size_t{sh.m} * sh.n * 4 + 64) / 4);
+      for (auto& x : arena) x = unit(rng);
+      std::vector<uint8_t> rodata(b_elems * 2);
+      std::vector<float> b(b_elems);
+      for (size_t i = 0; i < b_elems; ++i) {
+        const uint16_t bits =
+            static_cast<uint16_t>(std::bit_cast<uint32_t>(unit(rng)) >> 16);
+        std::memcpy(rodata.data() + i * 2, &bits, 2);
+        b[i] = std::bit_cast<float>(static_cast<uint32_t>(bits) << 16);
+      }
+      UpdateInstruction ins;
+      ins.opcode =
+          static_cast<uint16_t>(nt ? OpCode::kGemmNTBF16 : OpCode::kGemmNNBF16);
+      ins.flags = kFlagRelaxed;
+      ins.in[0] = MakeArenaRef(0);
+      ins.in[1] = MakeRodataRef(0);
+      ins.in[2] = MakeArenaRef(c_off);
+      ins.out[0] = sh.m;
+      ins.out[1] = sh.n;
+      ins.out[2] = sh.k;
+      auto twin = RunTwin({ins}, arena, rodata);
+      ASSERT_OK(twin);
+      EXPECT_EQ(twin->gpu_relaxed, 1u);
+      double scale = 0.0, err = 0.0;
+      for (uint32_t m = 0; m < sh.m; ++m)
+        for (uint32_t n = 0; n < sh.n; ++n) {
+          double ref = 0.0;
+          for (uint32_t kk = 0; kk < sh.k; ++kk)
+            ref += static_cast<double>(rne(arena[size_t{m} * sh.k + kk])) *
+                   (nt ? b[size_t{n} * sh.k + kk] : b[size_t{kk} * sh.n + n]);
+          scale = std::max(scale, std::fabs(ref));
+          err = std::max(
+              err,
+              std::fabs(twin->gpu[c_off / 4 + size_t{m} * sh.n + n] - ref));
+        }
+      EXPECT_LT(err, 2e-6 * scale);
+    }
+  }
 }
 
 TEST(MetalBackend, AttentionMatchesCpuAtModelShape) {
