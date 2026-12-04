@@ -575,6 +575,77 @@ class RelaxedModelTest(unittest.TestCase):
             else:
                 os.environ["SEEML_CERTIFY_THREADS"] = saved
 
+    def test_the_worker_count_is_the_override_then_the_host(self):
+        # SEEML_CERTIFY_THREADS wins; without it an Apple-silicon host's
+        # performance cores (2026-12-04), and where the host does not say
+        # — another OS, no sysctl, a reply that is not two counts, one
+        # kind of core — its cores, as before. Eight at most either way,
+        # never more cores than the interpreter counts, and the host is
+        # asked once a process, not once a product.
+        saved = os.environ.get("SEEML_CERTIFY_THREADS")
+        probe, spawn = cn.performance_cores, cn.subprocess.run
+        cpu_count, host = os.cpu_count, sys.platform
+        asked = []
+
+        def a_host(cores, performance):
+            def stub():
+                asked.append(performance)
+                return performance
+
+            os.cpu_count = lambda: cores
+            cn.performance_cores = stub
+            cn.host_workers.cache_clear()
+
+        try:
+            a_host(10, 4)
+            os.environ["SEEML_CERTIFY_THREADS"] = "3"
+            self.assertEqual(cn.matmul_workers(), 3)
+            self.assertEqual(asked, [])
+            for junk in ("0", "-2", "many"):
+                os.environ["SEEML_CERTIFY_THREADS"] = junk
+                self.assertEqual(cn.matmul_workers(), 4)
+            os.environ.pop("SEEML_CERTIFY_THREADS")
+            self.assertEqual(cn.matmul_workers(), 4)
+            self.assertEqual(asked, [4])  # four readings, one question
+            for cores, performance, want in (
+                    (10, None, 8), (4, None, 4), (None, None, 1),
+                    (24, 16, 8), (2, 4, 2)):
+                a_host(cores, performance)
+                self.assertEqual(cn.matmul_workers(), want,
+                                 str((cores, performance)))
+            cn.performance_cores = probe
+
+            class Reply:
+                def __init__(self, stdout):
+                    self.stdout = stdout
+
+            def missing(*args, **kwargs):
+                raise FileNotFoundError("sysctl")
+
+            def hung(*args, **kwargs):
+                raise subprocess.TimeoutExpired("sysctl", 5)
+
+            sys.platform = "linux"
+            cn.subprocess.run = lambda *a, **k: Reply("2\n4\n")
+            self.assertIsNone(cn.performance_cores())
+            sys.platform = "darwin"
+            self.assertEqual(cn.performance_cores(), 4)
+            for reply in ("", "4\n", "1\n8\n", "2\n0\n", "2\n4\n6\n",
+                          "unknown oid\n"):
+                cn.subprocess.run = lambda *a, _r=reply, **k: Reply(_r)
+                self.assertIsNone(cn.performance_cores(), repr(reply))
+            for failure in (missing, hung):
+                cn.subprocess.run = failure
+                self.assertIsNone(cn.performance_cores())
+        finally:
+            cn.performance_cores, cn.subprocess.run = probe, spawn
+            os.cpu_count, sys.platform = cpu_count, host
+            cn.host_workers.cache_clear()
+            if saved is None:
+                os.environ.pop("SEEML_CERTIFY_THREADS", None)
+            else:
+                os.environ["SEEML_CERTIFY_THREADS"] = saved
+
     def test_the_any_order_bound_bounds_every_schedule(self):
         rng = np.random.default_rng(2)
         benign = rng.standard_normal((64, 777))

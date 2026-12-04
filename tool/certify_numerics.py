@@ -81,15 +81,18 @@ input; 2 bad arguments. Needs NumPy for `certify`; `verify` is standard
 library only.
 
 The relaxed arm's matrix products run a block of output rows per thread:
-SEEML_CERTIFY_THREADS sets how many (default: the host's cores, up to
-eight). A speed knob only — the certificate is the same at any count.
+SEEML_CERTIFY_THREADS sets how many (default: an Apple-silicon host's
+performance cores, else the host's cores — eight at most either way). A
+speed knob only — the certificate is the same at any count.
 """
 import argparse
 import concurrent.futures
+import functools
 import hashlib
 import json
 import math
 import os
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -393,14 +396,62 @@ class LaneBackend(fx.NumpyBackend):
         return out
 
 
+def performance_cores():
+    """An Apple-silicon host's performance-core count, or None where the
+    host does not say (another OS, no sysctl) or has one kind of core
+    (hw.nperflevels below two — an Intel Mac, where the first level would
+    be every core it has)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "hw.nperflevels",
+             "hw.perflevel0.physicalcpu"],
+            capture_output=True, text=True, timeout=5).stdout
+        levels, count = (int(field) for field in out.split())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return count if levels > 1 and count > 0 else None
+
+
+@functools.lru_cache(maxsize=None)
+def host_workers():
+    """The worker count where SEEML_CERTIFY_THREADS sets none: an
+    Apple-silicon host's performance cores, else the host's cores — eight
+    at most either way, and never more cores than the interpreter counts
+    (`os.cpu_count`, which `-X cpu_count` overrides where the interpreter
+    has it).
+
+    Asked of the host once a process: every 2-D product reads the count,
+    and `performance_cores` starts a process for it (2026-12-04, the M5
+    of `matmul_workers` in the same state: 2.5 ms a reading against
+    0.04 ms for a small product; asked every time, 654 readings and 1.9
+    of the 4.6 s of this tool's test module)."""
+    cores = os.cpu_count() or 1
+    return min(8, cores, performance_cores() or cores)
+
+
 def matmul_workers():
     """Threads for the relaxed arm's row blocks: SEEML_CERTIFY_THREADS, else
-    the host's cores up to eight. A speed knob only (`_matmul_blocks`)."""
+    the host's count (`host_workers`). A speed knob only (`_matmul_blocks`).
+
+    The blocks hand the interpreter lock back and forth, and past the
+    performance cores that costs more than the extra threads give
+    (2026-12-04, an M5 with four performance and six efficiency cores, on
+    battery in Low Power Mode: the 42 M stand-in's certificate in 101 s at
+    one worker, 68 at two, 64 at three, 57 at four, 65 at six, 66 at eight,
+    system time 0.6 s to 36 s; Qwen2.5-0.5B's in 846 s at four against
+    1,011 s at eight, one run each). Nothing was measured off Apple
+    silicon, so the rule there is unchanged; and nothing past eight
+    workers, so a host with more performance cores than that keeps the
+    eight it had."""
     try:
         asked = int(os.environ.get("SEEML_CERTIFY_THREADS", "0"))
     except ValueError:
         asked = 0
-    return asked if asked > 0 else min(8, os.cpu_count() or 1)
+    if asked > 0:
+        return asked
+    return host_workers()
 
 
 class DryMemory:
