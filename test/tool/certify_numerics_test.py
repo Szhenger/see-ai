@@ -575,6 +575,51 @@ class RelaxedModelTest(unittest.TestCase):
             else:
                 os.environ["SEEML_CERTIFY_THREADS"] = saved
 
+    def test_the_worker_count_is_the_override_then_the_host(self):
+        # SEEML_CERTIFY_THREADS wins; without it an Apple-silicon host's
+        # performance cores (2026-12-04), and where the host does not say
+        # — another OS, no sysctl, a reply that is not a count — the
+        # cores up to eight, as before.
+        saved = os.environ.get("SEEML_CERTIFY_THREADS")
+        perf, run, platform = cn.performance_cores, cn.subprocess.run, sys.platform
+        try:
+            cn.performance_cores = lambda: 4
+            os.environ["SEEML_CERTIFY_THREADS"] = "3"
+            self.assertEqual(cn.matmul_workers(), 3)
+            for junk in ("0", "-2", "many"):
+                os.environ["SEEML_CERTIFY_THREADS"] = junk
+                self.assertEqual(cn.matmul_workers(), 4)
+            os.environ.pop("SEEML_CERTIFY_THREADS")
+            self.assertEqual(cn.matmul_workers(), 4)
+            cn.performance_cores = lambda: None
+            self.assertEqual(cn.matmul_workers(), min(8, os.cpu_count() or 1))
+            cn.performance_cores = perf
+
+            class Reply:
+                def __init__(self, stdout):
+                    self.stdout = stdout
+
+            def missing(*args, **kwargs):
+                raise FileNotFoundError("sysctl")
+
+            sys.platform = "linux"
+            cn.subprocess.run = lambda *a, **k: Reply("4\n")
+            self.assertIsNone(cn.performance_cores())
+            sys.platform = "darwin"
+            self.assertEqual(cn.performance_cores(), 4)
+            for reply in ("", "0\n", "unknown oid\n"):
+                cn.subprocess.run = lambda *a, _r=reply, **k: Reply(_r)
+                self.assertIsNone(cn.performance_cores())
+            cn.subprocess.run = missing
+            self.assertIsNone(cn.performance_cores())
+        finally:
+            cn.performance_cores, cn.subprocess.run = perf, run
+            sys.platform = platform
+            if saved is None:
+                os.environ.pop("SEEML_CERTIFY_THREADS", None)
+            else:
+                os.environ["SEEML_CERTIFY_THREADS"] = saved
+
     def test_the_any_order_bound_bounds_every_schedule(self):
         rng = np.random.default_rng(2)
         benign = rng.standard_normal((64, 777))

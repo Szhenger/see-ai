@@ -81,8 +81,9 @@ input; 2 bad arguments. Needs NumPy for `certify`; `verify` is standard
 library only.
 
 The relaxed arm's matrix products run a block of output rows per thread:
-SEEML_CERTIFY_THREADS sets how many (default: the host's cores, up to
-eight). A speed knob only — the certificate is the same at any count.
+SEEML_CERTIFY_THREADS sets how many (default: an Apple-silicon host's
+performance cores, else the host's cores up to eight). A speed knob only —
+the certificate is the same at any count.
 """
 import argparse
 import concurrent.futures
@@ -90,6 +91,7 @@ import hashlib
 import json
 import math
 import os
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -393,14 +395,41 @@ class LaneBackend(fx.NumpyBackend):
         return out
 
 
+def performance_cores():
+    """An Apple-silicon host's performance-core count, or None where the
+    host does not say (another OS, an Intel Mac, no sysctl)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "hw.perflevel0.physicalcpu"],
+            capture_output=True, text=True, timeout=5).stdout
+        count = int(out.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return count if count > 0 else None
+
+
 def matmul_workers():
     """Threads for the relaxed arm's row blocks: SEEML_CERTIFY_THREADS, else
-    the host's cores up to eight. A speed knob only (`_matmul_blocks`)."""
+    an Apple-silicon host's performance cores, else the host's cores up to
+    eight. A speed knob only (`_matmul_blocks`).
+
+    The blocks hand the interpreter lock back and forth, and past the
+    performance cores that costs more than the extra threads give
+    (2026-12-04, an M5 with four performance and six efficiency cores, on
+    battery: the 42 M stand-in's certificate in 101 s at one worker, 68 at
+    two, 64 at three, 57 at four, 65 at six, 66 at eight, system time 0.6 s
+    to 36 s; Qwen2.5-0.5B's in 846 s at four against 1,011 s at eight, one
+    run each). Nothing was measured off Apple silicon, so the rule there is
+    unchanged."""
     try:
         asked = int(os.environ.get("SEEML_CERTIFY_THREADS", "0"))
     except ValueError:
         asked = 0
-    return asked if asked > 0 else min(8, os.cpu_count() or 1)
+    if asked > 0:
+        return asked
+    return performance_cores() or min(8, os.cpu_count() or 1)
 
 
 class DryMemory:
