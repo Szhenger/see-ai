@@ -181,7 +181,7 @@ TEST(ResourceAnalyzer, FrozenForwardEstimateChargesPeakNotSum) {
   SmfModel model = MakeMlp(4, 8, 2, /*seed=*/1);
   const TrainingFootprint train = EstimateTrainingFootprint(model, kBatch);
   const TrainingFootprint frozen =
-      EstimateFrozenForwardFootprint(model, kBatch);
+      EstimateFrozenForwardFootprint(model, kBatch, AttentionKind::kCached);
   EXPECT_EQ(frozen.weight_bytes, train.weight_bytes);
   // Peak term: the widest activation is [16 x 8] f32.
   EXPECT_EQ(frozen.activation_bytes, kBatch * 8 * sizeof(float));
@@ -346,8 +346,62 @@ TEST(ResourceAnalyzer, TheEstimateNeverExceedsTheExactFootprint) {
   ASSERT_OK_AND_ASSIGN(
       CompiledUpdate mlp,
       UpdateCompiler(mlp_config).Compile(seeml::testing::MakeMlp(6, 10, 3, 1)));
+  // A teacher whose probability cache is its widest term, under each
+  // family: forced, and tiled by `auto` on the sum of both models' caches
+  // (the student's alone fits the cache budget). One decision covers every
+  // attention op of the plan, so a tiled teacher holds no cache either.
+  const int64_t long_seq = 256, long_batch = 2 * long_seq;
+  const SmfModel long_model = seeml::testing::MakeTinyTokenDecoder(
+      vocab, dim, heads, long_seq, ffn, 41);
+  const SmfModel long_teacher = seeml::testing::MakeTinyTokenDecoder(
+      vocab, dim, heads, long_seq, ffn, 43);
+  const uint64_t one_cache =
+      static_cast<uint64_t>(long_batch) * heads * long_seq * sizeof(float);
+  auto distilled_with = [&](AttentionKind kind,
+                            std::vector<std::string> targets = {}) {
+    UpdateConfig config = base;
+    config.batch = long_batch;
+    config.loss = LossKind::kKLDistill;
+    config.attention = kind;
+    config.attention_cache_budget_bytes = one_cache;
+    config.lora.target_filters = std::move(targets);
+    return UpdateCompiler(config).Compile(long_model, &long_teacher);
+  };
+  ASSERT_OK_AND_ASSIGN(CompiledUpdate teacher_cached,
+                       distilled_with(AttentionKind::kCached));
+  ASSERT_OK_AND_ASSIGN(CompiledUpdate teacher_tiled,
+                       distilled_with(AttentionKind::kTiled));
+  ASSERT_OK_AND_ASSIGN(CompiledUpdate teacher_auto,
+                       distilled_with(AttentionKind::kAuto));
+  // With the head alone adapted no gradient reaches the student's
+  // attention, whose cache then dies at the op — and still counts toward
+  // the sum `auto` tiles on.
+  ASSERT_OK_AND_ASSIGN(CompiledUpdate head_only_auto,
+                       distilled_with(AttentionKind::kAuto, {"wh"}));
+  EXPECT_FALSE(teacher_cached.attention_tiled);
+  EXPECT_TRUE(teacher_tiled.attention_tiled);
+  EXPECT_TRUE(teacher_auto.attention_tiled);
+  EXPECT_TRUE(head_only_auto.attention_tiled);
+  EXPECT_EQ(teacher_auto.plan, teacher_tiled.plan);
+  EXPECT_EQ(teacher_auto.estimate_bytes, teacher_tiled.estimate_bytes);
+  EXPECT_LT(teacher_tiled.estimate_bytes, teacher_cached.estimate_bytes);
+  // A constant no op reads is not packed, so it is not counted: the same
+  // plan, the same bound.
+  SmfModel with_spare = model;
+  SmfTensor spare = model.tensors.back();
+  ASSERT_TRUE(spare.is_const);
+  spare.name = "spare";
+  with_spare.tensors.push_back(spare);
+  ASSERT_OK_AND_ASSIGN(CompiledUpdate spared,
+                       UpdateCompiler(base).Compile(with_spare));
+  ASSERT_OK_AND_ASSIGN(CompiledUpdate unspared,
+                       UpdateCompiler(base).Compile(model));
+  EXPECT_EQ(spared.plan, unspared.plan);
+  EXPECT_EQ(spared.estimate_weight_bytes, unspared.estimate_weight_bytes);
   for (const CompiledUpdate* c :
-       {&plain, &remat, &int8, &tiled, &bf16, &distilled, &adapter, &mlp}) {
+       {&plain, &remat, &int8, &tiled, &bf16, &distilled, &adapter, &mlp,
+        &teacher_cached, &teacher_tiled, &teacher_auto, &head_only_auto,
+        &spared}) {
     EXPECT_GT(c->estimate_bytes, 0u);
     EXPECT_LE(c->estimate_bytes, c->arena_size + c->plan.size());
   }

@@ -164,7 +164,8 @@ struct TrainingFootprint;
 
 /// The `--attention auto` rule (E11, plan v15; F3 #131 design item 3) as
 /// the driver applies it to the step-0 footprint. A forced kind is returned
-/// as given. `auto` keeps the probability caches while they fit
+/// as given. `auto` keeps the probability caches while they — the
+/// student's and a teacher's together, as the attention pass sums them — fit
 /// `config.attention_cache_budget_bytes` and — only when
 /// `config.memory_budget_bytes` is configured — the whole footprint fits
 /// that budget with them; it tiles otherwise. It never reads the compiling

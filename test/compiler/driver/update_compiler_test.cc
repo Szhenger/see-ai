@@ -1186,6 +1186,11 @@ TEST(UpdateCompiler, AttentionAutoDecidesAgainstAConfiguredBudgetOnly) {
   EXPECT_EQ(DecideAttention(fp, config), AttentionKind::kTiled);
   config.attention_cache_budget_bytes = fp.probs_cache_bytes;
   EXPECT_EQ(DecideAttention(fp, config), AttentionKind::kCached);
+  // The caches no backward reads (a teacher's) weigh with the rest: the
+  // pass tiles on the sum.
+  fp.unread_cache_bytes = 1;
+  EXPECT_EQ(DecideAttention(fp, config), AttentionKind::kTiled);
+  fp.unread_cache_bytes = 0;
   // A forced family is obeyed whatever the budgets say.
   config.memory_budget_bytes = 1;
   config.attention_cache_budget_bytes = 0;

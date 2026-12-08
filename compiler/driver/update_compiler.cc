@@ -23,6 +23,7 @@
 #include "compiler/frontend/ingressor/export_report.h"
 #include "compiler/frontend/ingressor/model_reader.h"
 #include "compiler/frontend/tokenization/corpus_ingress.h"
+#include "source/contract/bounds.h"
 #include "source/contract/split.h"
 #include "compiler/frontend/topology/sema.h"
 #include "compiler/frontend/representation/sir.h"
@@ -611,12 +612,23 @@ Status Compilation::ProveFootprint() {
       (config_.remat == RematKind::kAuto && config_.memory_budget_bytes != 0))
     footprint.activation_bytes -=
         std::min(footprint.recomputable_bytes, footprint.activation_bytes);
-  if (wants_teacher)
-    footprint += EstimateFrozenForwardFootprint(*teacher, batch);
   // The merged deltas are full-size f32 whatever the base is stored as
   // (finding #8): under --quantize-base, 4x the weights they patch.
   footprint.delta_bytes =
       EstimateLoraDeltaBytes(source, config_.lora.target_filters);
+  // What the plan holds under an attention family: tiled, a stats row
+  // stands where each probability cache would — the student's, kept for
+  // the backward, and the teacher's, inside its frozen forward's peak.
+  // One decision covers both models, so one rule prices both.
+  const auto held_under = [&, student = footprint](AttentionKind family) {
+    TrainingFootprint held = student;
+    if (family == AttentionKind::kTiled)
+      held.probs_cache_bytes = held.attention_stats_bytes;
+    if (wants_teacher)
+      held += EstimateFrozenForwardFootprint(*teacher, batch, family);
+    return held;
+  };
+  footprint = held_under(AttentionKind::kCached);
   // The attention decision (E11, plan v15), made on the footprint by
   // DecideAttention (below) — the cache budget, and the memory budget when
   // one is configured; never the compiling host's memory. --attention
@@ -630,7 +642,7 @@ Status Compilation::ProveFootprint() {
               " B of probability caches become " +
               std::to_string(footprint.attention_stats_bytes) +
               " B of stats rows");
-    footprint.probs_cache_bytes = footprint.attention_stats_bytes;
+    footprint = held_under(AttentionKind::kTiled);
   }
   {
     AccountantFacts& acc = facts.frontend.accountant;
@@ -660,11 +672,10 @@ Status Compilation::ProveFootprint() {
     // to weigh them against — and the footprint does not fit: say when the
     // tiled family would, so the refusal names its own remedy.
     std::string why = fits.error();
-    if (attention == AttentionKind::kCached &&
-        footprint.probs_cache_bytes > footprint.attention_stats_bytes) {
-      TrainingFootprint tiled = footprint;
-      tiled.probs_cache_bytes = footprint.attention_stats_bytes;
-      if (CheckTrainableLocally(tiled, config_.memory_budget_bytes))
+    if (attention == AttentionKind::kCached) {
+      const TrainingFootprint tiled = held_under(AttentionKind::kTiled);
+      if (tiled.total_bytes() < footprint.total_bytes() &&
+          CheckTrainableLocally(tiled, config_.memory_budget_bytes))
         why += config_.attention == AttentionKind::kAuto
                    ? " (--attention tiled would fit; --attention auto tiles "
                      "by itself only against a configured "
@@ -1803,8 +1814,11 @@ std::expected<CompiledUpdate, std::string> Compilation::Run() {
 AttentionKind DecideAttention(const TrainingFootprint& footprint,
                               const UpdateConfig& config) {
   if (config.attention != AttentionKind::kAuto) return config.attention;
+  // Every cache of the plan, read by a backward or not, the teacher's with
+  // the student's: the sum the attention pass takes over the block it tiles.
   const bool over_budget =
-      footprint.probs_cache_bytes > config.attention_cache_budget_bytes;
+      SatAdd(footprint.probs_cache_bytes, footprint.unread_cache_bytes) >
+      config.attention_cache_budget_bytes;
   // Against a CONFIGURED memory budget only (see the header): with none,
   // the cache budget decides by itself, and the gate that follows keeps
   // its own, host-sized refusal. CheckTrainableLocally falls back to the
