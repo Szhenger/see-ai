@@ -984,7 +984,9 @@ TEST(MetalBackend, TheRelaxedSplitIsTheProductOfTheRoundedOperands) {
     ASSERT_OK(probe);
     if ((*probe)->device().find("relaxed GEMMs on tensor ops") ==
         std::string::npos)
-      return;  // the exact kernels serve: nothing relaxed to split
+      return ReportSkip(__FILE__, __LINE__,
+                        "no Metal 4 tensor-op library on this GPU: the "
+                        "relaxed GEMM kernels did not run");
   }
   struct Shape {
     uint32_t m, n, k;
