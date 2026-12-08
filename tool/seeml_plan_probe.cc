@@ -453,11 +453,13 @@ std::string LoadProgram(const std::vector<uint8_t>& plan,
   out->instructions.resize(static_cast<size_t>(count));
   if (count) std::memcpy(out->instructions.data(), plan.data() + off, bytes);
 
+  // The executor contract above decided, program by program, where a
+  // source ref may stand; this pass only recovers the extents it proved.
   out->extents.reserve(out->instructions.size());
   for (size_t i = 0; i < out->instructions.size(); ++i) {
     auto e = rt::DescribeInstruction(out->instructions[i], h.arena_size,
                                      h.rodata_size, h.version,
-                                     /*allow_source=*/section == "eval");
+                                     /*allow_source=*/true);
     if (!e) return "instruction " + std::to_string(i) + ": " + e.error();
     out->extents.push_back(*e);
   }

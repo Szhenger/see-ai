@@ -53,7 +53,9 @@ this interpreter then replays the section, executing instruction i on
 exactly the bytes the C++ runtime had before its instruction i, comparing
 its writes against the trace at  |a - b| <= atol + rtol * max|b|  (a
 per-tensor scale: a cancellation residue is judged against the tensor it
-lives in), and adopting the C++ bytes before instruction i+1. Each opcode
+lives in; an integer output — the document starts — must be equal, and
+an 8-bit moment code within one level), and adopting the C++ bytes before
+instruction i+1. Each opcode
 is therefore judged alone: no upstream rounding is amplified into a
 downstream verdict (AdamW's first steps divide by |g| + eps, which turns
 1e-7 of gradient noise into a visible parameter difference), and a
@@ -1333,7 +1335,8 @@ def _count(shape):
 
 class Memory:
     """The two address spaces of a plan. `recorder`, when set, receives
-    (arena_offset, f32 ndarray) for every arena write — the diff trace."""
+    (arena_offset, ndarray) for every arena write — the diff trace: f32, or
+    the stored type of a host write (the 8-bit codes, an integer table)."""
 
     def __init__(self, plan, backend):
         self.plan, self.x, self.np = plan, backend, backend.np
@@ -2172,7 +2175,7 @@ def _attn_fwd(m, x, ins, step):
 def _segment_starts(m, x, ins, step):
     """v25 (#191): every position's document start, one past the last
     out[1] id (the document separator, #218) strictly before it — written
-    as the i32 bits the runtime writes."""
+    as the i32 the runtime writes, which the differ holds exactly."""
     import numpy as np
     b, s = hi_lo(ins.out[0])
     eos = int(ins.out[1])
@@ -2184,7 +2187,7 @@ def _segment_starts(m, x, ins, step):
             starts[bi, t] = start
             if tokens[bi, t] == eos:
                 start = t + 1
-    m.write(ins.src[1], x.host(starts.reshape(-1).view("<f4")))
+    m.write_host(ins.src[1], starts.reshape(-1))
 
 
 def _attn_fwd_seg(m, x, ins, step):
@@ -2722,7 +2725,7 @@ class Differ:
         self.np, self.rtol, self.atol = np, rtol, atol
         self.per_opcode, self.failures, self.compared = {}, [], 0
         # The structural subset of `failures` (instruction count, write
-        # set, shape): what no tolerance can excuse. A certificate's
+        # set, shape, an integer output): what no tolerance can excuse. A certificate's
         # verify reads this, not `agrees`, since a certified site is
         # allowed past the diff tolerance by design (review F41).
         self.mismatches = []
@@ -2776,6 +2779,30 @@ class Differ:
                 f"levels (element {at}: here {int(got[at])}, "
                 f"C++ {int(ref[at])})")
 
+    def _integers(self, label, index, name, off, got, ref):
+        """An integer output (the oracle wrote it typed: Memory.write_host)
+        against the device's bytes: equal, element for element. No tolerance
+        applies — as float32 bits a small integer is a denormal, under any
+        absolute floor."""
+        np = self.np
+        ref = ref.view(np.uint8)
+        if ref.size != got.nbytes:
+            self._mismatch(f"{label} #{index} {name} @{off}: {got.nbytes} "
+                           f"bytes of integers vs {ref.size}")
+            return
+        ref = ref.view(got.dtype)
+        self.compared += 1
+        stat = self.per_opcode.setdefault(name, new_stat(name))
+        stat["extents"] += 1
+        stat["integer_extents"] = stat.get("integer_extents", 0) + 1
+        wrong = np.flatnonzero(got != ref)
+        if wrong.size:
+            at = int(wrong[0])
+            self._mismatch(
+                f"{label} #{index} {name} @{off}: {wrong.size} of {got.size} "
+                f"integers differ (element {at}: here {int(got[at])}, "
+                f"C++ {int(ref[at])})")
+
     def outside(self, label, before, after, trace):
         """N33 (CR2 #143): a byte the C++ backend changed outside every
         extent its validator declared written is a kernel writing where
@@ -2825,6 +2852,9 @@ class Differ:
                 got = mine_by_off[off]
                 if got.dtype in (np.int8, np.uint8):
                     self._codes(label, index, name, off, got, ref)
+                    continue
+                if got.dtype.kind in "iu":
+                    self._integers(label, index, name, off, got, ref)
                     continue
                 if got.shape != ref.shape:
                     self._mismatch(f"{label} #{index} {name} @{off}: "

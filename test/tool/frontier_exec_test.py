@@ -1111,6 +1111,11 @@ MATRIX = [
     ("dec_moments_int8_global_accum", "decoder.smf", "decoder_corpus.sds", 12,
      ["--moments", "int8", "--clip-mode", "global", "--clip-norm", "0.05",
       "--grad-accum", "2", "--lora-rank", "4"]),
+    # The adapter-only package (plan v21): every frozen weight is a source
+    # ref, so the train, step and merge programs read the model file too.
+    ("mlp_adapter_only", "mlp.smf", "class.sds", 8, ["--adapter-only"]),
+    ("dec_adapter_only_accum", "decoder.smf", "decoder_corpus.sds", 12,
+     ["--adapter-only", "--grad-accum", "2", "--lora-rank", "4"]),
 ]
 # Opcodes no seeml-update-compile invocation produces today: kNop is a
 # placeholder, kCopy a utility no pass selects, and kReduceRows the bias
@@ -1320,6 +1325,27 @@ class DifferentialSuite(unittest.TestCase):
             blamed = {re.search(r"#\d+ (\S+)", line).group(1)
                       for line in report["failures"]}
             self.assertEqual(blamed, {fx.OPCODES[opcode]})
+
+    def test_the_oracle_has_teeth_on_an_integer_output(self):
+        """A document-start table is integers: a wrong start is a
+        disagreement at any tolerance, blamed on the opcode that wrote it.
+        The mutant reads another separator id, so its starts are wrong
+        whichever way the interpreter stores them."""
+        def another_separator(m, x, ins, step):
+            out = (ins.out[0], ins.out[1] + 1) + tuple(ins.out[2:])
+            original(m, x, fx.Instruction(ins.opcode, ins.flags, ins.src,
+                                          out, ins.imm), step)
+        original = fx.INTERPRETER[55]
+        fx.INTERPRETER[55] = another_separator
+        try:
+            status, report, _ = self.diff("dec_segment")
+        finally:
+            fx.INTERPRETER[55] = original
+        self.assertEqual(status, 1)
+        self.assertFalse(report["agrees"])
+        blamed = {re.search(r"#\d+ (\S+)", line).group(1)
+                  for line in report["failures"]}
+        self.assertEqual(blamed, {fx.OPCODES[55]})
 
     def test_float32_backends_agree_too(self):
         for backend in ("numpy32", "torch", "mlx"):
