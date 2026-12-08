@@ -832,7 +832,7 @@ TEST(MetalBackend, RelaxedGemmsMatchCpuAtTheBf16Tolerance) {
   auto backend = CreateMetalBackend();
   ASSERT_OK(backend);
   const bool tensor_ops =
-      (*backend)->device().find("relaxed GEMMs on tensor ops") !=
+      (*backend)->device().find("Metal 4 tensor-op library available") !=
       std::string::npos;
   backend->reset();
   struct Shape {
@@ -983,7 +983,7 @@ TEST(MetalBackend, TheRelaxedSplitIsTheProductOfTheRoundedOperands) {
   {
     auto probe = CreateMetalBackend();
     ASSERT_OK(probe);
-    if ((*probe)->device().find("relaxed GEMMs on tensor ops") ==
+    if ((*probe)->device().find("Metal 4 tensor-op library available") ==
         std::string::npos)
       return ReportSkip(__FILE__, __LINE__,
                         "no Metal 4 tensor-op library on this GPU: the "
@@ -1794,6 +1794,54 @@ TEST(MetalBackend, ANonFiniteGradientNormIsRefusedAlikeOnBothBackends) {
   ASSERT_OK(twin);
   ExpectRangeClose("clip_norm over the cap", *twin, 16, 4, 1e-6, 1e-6);
   EXPECT_NEAR(twin->cpu[16], 3.0f / 13.0f, 1e-6);  // ||g|| = 13, cap 1
+}
+
+TEST(MetalBackend, AFiniteNormPastTheF32SumIsClippedOnCpuAndRefusedOnMetal) {
+  // The one input the two clips answer differently (backend.h,
+  // kNonFiniteNormRefusal): 64 floats of 1e20 have the finite norm 8e20,
+  // which the CPU's double sum finds and clips to the cap; their squares
+  // overflow the GPU's f32 sum, so Metal refuses the step with the
+  // non-finite verdict and writes nothing.
+  if (Skip()) return;
+  constexpr size_t kCount = 64;
+  UpdateInstruction clip;
+  clip.opcode = static_cast<uint16_t>(OpCode::kClipNorm);
+  clip.in[0] = MakeArenaRef(0);
+  clip.in[1] = F32Bits(1.0f);
+  clip.out[0] = kCount;
+  const std::vector<uint8_t> no_rodata(64, 0);
+  for (int which = 0; which < 2; ++which) {
+    auto backend =
+        which == 0
+            ? std::expected<std::unique_ptr<ExecutorBackend>, std::string>(
+                  CreateCpuBackend())
+            : CreateMetalBackend();
+    ASSERT_OK(backend);
+    const size_t bytes = 16384;
+    uint8_t* arena = static_cast<uint8_t*>(std::aligned_alloc(16384, bytes));
+    ASSERT_TRUE(arena != nullptr);
+    std::memset(arena, 0, bytes);
+    const float big = 1e20f;
+    for (size_t i = 0; i < kCount; ++i)
+      std::memcpy(arena + i * sizeof(float), &big, sizeof(float));
+    ASSERT_OK((*backend)->Bind(arena, bytes, no_rodata.data(), no_rodata.size(),
+                               no_rodata.size()));
+    std::string error;
+    if (auto r = (*backend)->Execute(clip, StepParams{}); !r) error = r.error();
+    if (auto r = (*backend)->Flush(); !r && error.empty()) error = r.error();
+    std::vector<float> after(kCount);
+    std::memcpy(after.data(), arena, kCount * sizeof(float));
+    backend->reset();  // unbind before the arena goes away
+    std::free(arena);
+    if (which == 0) {
+      EXPECT_EQ(error, std::string());
+      for (const float g : after) EXPECT_EQ(g, 0.125f);  // 1e20 / 8e20
+    } else {
+      EXPECT_EQ(error, std::string(kNonFiniteNormRefusal));
+      for (const float g : after)
+        EXPECT_EQ(std::bit_cast<uint32_t>(g), std::bit_cast<uint32_t>(big));
+    }
+  }
 }
 
 TEST(MetalBackend, TheSegmentMaskIsAppliedAlike) {

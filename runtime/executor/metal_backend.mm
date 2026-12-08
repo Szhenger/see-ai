@@ -42,10 +42,10 @@
 // Batching (G1b-3): consecutive GPU-resident instructions are encoded into
 // one command buffer through one serial compute encoder (Metal orders
 // dispatches within it and tracks their memory hazards). A CPU-resident
-// instruction — the loss kernels, the embedding gather — runs inline, but
-// only after any pending GPU instruction it depends on has completed: the
-// validator's operand extents (DescribeInstruction) decide, so dependency
-// tracking is never looser than the bounds proof. The engine flushes at
+// instruction — the MSE and KL loss kernels — runs inline, but only after
+// any pending GPU instruction it depends on has completed: the validator's
+// operand extents (DescribeInstruction) decide, so dependency tracking is
+// never looser than the bounds proof. The engine flushes at
 // the end of every range, which makes each program (or timed phase) the
 // batching unit. A command buffer that ends in any state but Completed
 // aborts the update with an executor diagnostic — never a silent fallback
@@ -53,10 +53,10 @@
 //
 // Coverage (G1b-4): the GEMM family (simdgroup-MMA tiles with fused
 // epilogues and the int8 variants), the transformer family, elementwise,
-// normalization, RoPE, ClipNorm (the CPU's chunk geometry, partials
-// combined in chunk order) and both optimizer steps run on the GPU; the
-// three loss families and the embedding gather stay on the CPU (once per
-// step, small). Determinism is per-backend: bitwise run-to-run on the same
+// normalization, RoPE, the embedding gather, the softmax cross-entropy
+// losses, ClipNorm (the CPU's chunk geometry, partials combined in chunk
+// order) and the optimizer steps run on the GPU; the MSE and KL loss
+// families stay on the CPU (once per step, small). Determinism is per-backend: bitwise run-to-run on the same
 // device, tolerance against the CPU (docs/roadmap.md).
 // =============================================================================
 
@@ -356,9 +356,8 @@ class MetalBackend final : public ExecutorBackend {
     s += rodata_buf_ == nil
              ? ""
              : (rodata_zero_copy_ ? ", rodata zero-copy" : ", rodata copied");
-    s += relaxed_
-             ? ", relaxed GEMMs on tensor ops"
-             : ", relaxed GEMMs on the exact kernels (" + relaxed_reason_ + ")";
+    s += relaxed_ ? ", Metal 4 tensor-op library available"
+                  : ", no Metal 4 tensor-op library (" + relaxed_reason_ + ")";
     if (source_on_cpu_)
       s += ", source model on the CPU (" + std::to_string(source_bytes_) +
            " B; with the arena and the rodata it exceeds the GPU working "
