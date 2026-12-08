@@ -315,6 +315,31 @@ TEST(DurableIo, ASidecarNameAlreadyTakenIsLeftAloneAndTheNextOneUsed) {
 }
 #endif
 
+TEST(DurableIo, AnEditCollectsADeadCommitsSidecarButNeverItsSource) {
+  ScopedTempDir dir;
+  const pid_t dead = ::fork();
+  if (dead == 0) ::_exit(0);
+  ASSERT_GT(dead, 0);
+  int status = 0;
+  ASSERT_EQ(::waitpid(dead, &status, 0), dead);  // reaped: no such process
+  const std::string src = dir.File("src.smf");
+  const std::string dst = dir.File("o.smf");
+  const std::string orphan = dst + ".tmp." + std::to_string(dead) + ".0";
+  const std::vector<uint8_t> bytes(4096, 7);
+  ASSERT_OK(WriteFileDurable(src, bytes.data(), bytes.size()));
+  ASSERT_OK(WriteFileDurable(orphan, bytes.data(), bytes.size()));
+
+  // The orphan of a dead writer goes with the next commit to its path.
+  ASSERT_OK(EditFirstByte(src, dst, /*commit=*/true));
+  EXPECT_FALSE(ReadFileBytes(orphan).has_value());
+
+  // The same name as the edit's source is read, committed from, and kept.
+  ASSERT_OK(WriteFileDurable(orphan, bytes.data(), bytes.size()));
+  ASSERT_OK(EditFirstByte(orphan, dst, /*commit=*/true));
+  ASSERT_OK_AND_ASSIGN(auto kept, ReadFileBytes(orphan));
+  EXPECT_TRUE(kept == bytes);
+}
+
 TEST(DurableIo, DurableFileEditLeavesAStaleSidecarNameAsItWas) {
   ScopedTempDir dir;
   const std::string src = dir.File("src.smf");

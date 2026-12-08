@@ -280,6 +280,10 @@ std::expected<DurableFileEdit, std::string> DurableFileEdit::Begin(
   if (!in)
     return diag::persisting::Error(diag::persisting::kDurableIo,
                                    "cannot open '" + source + "'");
+  // A commit killed mid-copy leaves a model-sized sidecar; the next commit
+  // to the same destination collects it. A source named like one is the
+  // file being read, and stays.
+  if (!source.starts_with(dest + ".tmp.")) (void)CollectDeadSidecars(dest);
   // tmp_ is named only once the sidecar is this edit's own creation: the
   // destructor removes tmp_, and must never remove a file it found.
   edit.f_ = OpenSidecarStream(dest, &edit.tmp_);
