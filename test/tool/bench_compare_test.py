@@ -16,7 +16,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(REPO, "tool"))
@@ -573,6 +573,71 @@ class GateTest(unittest.TestCase):
             cells[first] = {"rows_per_s": bad}
             self.assertEqual(gate.night(rep), 1, (bad, gate.log))
             self.assertIn("is not a rate", gate.log)
+
+    def with_rate(self, rep, bad):
+        """`rep` with its first key's rate replaced; the key's name."""
+        name = sorted(rep["fixtures"])[0]
+        cells = rep["fixtures"][name]["threads"]
+        first = sorted(cells)[0]
+        cells[first] = {"rows_per_s": bad}
+        return f"{name}@{first}t/cpu"
+
+    def test_a_report_with_a_non_rate_never_seeds_a_baseline(self):
+        for bad in (0.0, float("nan")):
+            gate = Gate(tempfile.mkdtemp(dir=self.tmp))
+            rep = report(1.0)
+            key = self.with_rate(rep, bad)
+            self.assertEqual(gate.night(rep), 1, (bad, gate.log))
+            self.assertIn(f"{key}: {bad!r} rows/s is not a rate", gate.log)
+            self.assertFalse(os.path.exists(gate.baseline))
+            self.assertFalse(os.path.exists(gate.epoch))
+
+    def test_a_new_key_with_a_non_rate_is_not_promoted(self):
+        # A key only tonight's report holds is skipped by the comparison,
+        # and the report is then the next baseline: its rate is held too.
+        gate = Gate(self.tmp, epoch=False)
+        seed = report(1.0)
+        added = sorted(seed["fixtures"])[0]
+        del seed["fixtures"][added]
+        self.assertEqual(gate.night(seed), 0)
+        before = gate.baseline_report()
+        rep = report(1.0, night=1)
+        key = self.with_rate(rep, 0.0)
+        self.assertTrue(key.startswith(added))
+        self.assertEqual(gate.night(rep), 1, gate.log)
+        self.assertIn(f"{key}: 0.0 rows/s is not a rate", gate.log)
+        self.assertEqual(gate.baseline_report(), before)
+
+    def test_a_non_rate_in_a_baseline_is_an_error_naming_the_key(self):
+        for which in ("baseline", "epoch"):
+            for bad in (0.0, float("nan")):
+                gate = Gate(tempfile.mkdtemp(dir=self.tmp))
+                self.assertEqual(gate.night(report(1.0)), 0)
+                path = getattr(gate, which)
+                with open(path) as f:
+                    poisoned = json.load(f)
+                key = self.with_rate(poisoned, bad)
+                with open(path, "w") as f:
+                    json.dump(poisoned, f)
+                self.assertEqual(gate.night(report(1.0, night=1)), 1,
+                                 (which, bad, gate.log))
+                self.assertIn(f"{path}: {key}: {bad!r} rows/s is not a rate",
+                              gate.log)
+                if which == "baseline":  # the epoch is read second
+                    self.assertNotIn("OK   ", gate.log)
+
+    def test_a_threshold_that_is_not_a_fraction_is_a_usage_error(self):
+        gate = Gate(self.tmp)
+        self.assertEqual(gate.night(report(1.0)), 0)
+        slow = report(1.0, night=1, regress={"mlp_64x512x3": 0.1})
+        for flag in ("--max-regression", "--max-epoch-regression"):
+            for bad in ("nan", "inf", "-0.1", "1", "1.5"):
+                with self.subTest(flag=flag, value=bad):
+                    with self.assertRaises(SystemExit) as usage, \
+                            redirect_stderr(io.StringIO()) as said:
+                        gate.night(slow, extra=[f"{flag}={bad}"])
+                    self.assertEqual(usage.exception.code, 2)
+                    self.assertIn(flag, said.getvalue())
 
     def test_different_kernel_policies_are_an_error(self):
         gate = Gate(self.tmp, epoch=False)

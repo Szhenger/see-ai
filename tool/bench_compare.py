@@ -28,7 +28,11 @@ removed on purpose; the nightly never passes it, and says so by re-seeding
 dispatch reaches only the host it lands on) and by re-pinning the committed
 epoch. A comparison with NO overlapping keys is an error (exit 1), not a
 pass: after a key rename the gate would otherwise be blind forever while
-printing "no regression".
+printing "no regression". So is a Tier A value that is not a positive
+finite number, in the current report or in either baseline (exit 1, naming
+the file and the key): it is refused when the report is read, before
+anything is compared, seeded or promoted. The two thresholds are fractions
+in [0, 1); any other value is a usage error (exit 2).
 
 The rolling baseline (last green night) catches step changes; a slow
 compounding drift of <10%/night would never trip it. --epoch-baseline names
@@ -123,16 +127,25 @@ import re
 import sys
 
 
-def tier_a(report):
+def tier_a(report, path):
     """{(fixture, threads, backend): rows_per_s} from a seeml-bench JSON
-    object. The backend joins the key (per-backend determinism doctrine:
-    a metal row is never compared against a cpu row); reports that predate
-    the field are cpu, the only backend that existed."""
+    object read from `path`. The backend joins the key (per-backend
+    determinism doctrine: a metal row is never compared against a cpu row);
+    reports that predate the field are cpu, the only backend that existed.
+    Every value is a rate — a positive finite number — or the report is
+    refused, whichever side of a comparison it is: a NaN fails every
+    comparison and a zero has no delta, so either would read as green, and
+    a promoted one would blind the gate on its key."""
     out = {}
     backend = report.get("backend", "cpu")
     for name, fx in report.get("fixtures", {}).items():
         for t, m in fx.get("threads", {}).items():
-            out[(name, t, backend)] = float(m["rows_per_s"])
+            key, value = (name, t, backend), m["rows_per_s"]
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or not value > 0):
+                raise GateError(f"{path}: {key_name(key)}: {value!r} rows/s "
+                                "is not a rate")
+            out[key] = float(value)
     return out
 
 
@@ -249,7 +262,7 @@ class Report:
         with open(path) as f:
             raw = json.load(f)
         self.path = path
-        self.tier_a = tier_a(raw)
+        self.tier_a = tier_a(raw, path)
         self.policy = kernel_policy(raw)
         self.calibration = calibration(raw, path)
         self.version = raw.get("seeml_version")
@@ -291,7 +304,7 @@ def compare(label, ref, cur, max_regression):
     runner_ratio)."""
     base, now = ref.tier_a, cur.tier_a
     ratio = runner_ratio(label, ref, cur)
-    shared = [k for k in base if k in now and base[k] > 0]
+    shared = [k for k in base if k in now]
     if ratio != 1.0 or (ref.calibration and cur.calibration):
         # The median raw key ratio is printed beside the calibration ratio
         # as a diagnostic only: normalizing by it would hide a regression
@@ -312,18 +325,12 @@ def compare(label, ref, cur, max_regression):
         compared.add(key_name(key))
         cur_v = now[key]
         norm_v = cur_v / ratio
-        delta = (norm_v - base_v) / base_v if base_v > 0 else 0.0
+        delta = (norm_v - base_v) / base_v
         shown = (f"{cur_v:.0f}" if ratio == 1.0
                  else f"{cur_v:.0f} (normalized {norm_v:.0f})")
         line = (f"{key_name(key)}: {base_v:.0f} -> {shown} rows/s "
                 f"({delta:+.1%}) vs {label}")
-        # A rate that is not a positive finite number is no measurement: a
-        # NaN fails every comparison, so `delta < -max` read it as green.
-        if not (isinstance(cur_v, (int, float)) and math.isfinite(cur_v)
-                and cur_v > 0):
-            failures[key_name(key)] = (f"{key_name(key)}: {cur_v!r} rows/s "
-                                       f"is not a rate (vs {label})")
-        elif delta < -max_regression:
+        if delta < -max_regression:
             failures[key_name(key)] = line
         else:
             print(f"bench_compare: OK   {line}")
@@ -390,6 +397,20 @@ def judge(label, failures, compared, previous, use_state, shas=(None, None)):
     return fatal, warned
 
 
+def loss_fraction(text):
+    """A --max-*-regression value: a fraction in [0, 1). A NaN compares
+    false with every delta and a loss of 1 or more cannot happen, so either
+    would switch the gate off."""
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not 0.0 <= value < 1.0:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a fraction in [0, 1)")
+    return value
+
+
 def main():
     # --host-slug and --cache-key stand alone. They are read first so the
     # two positionals stay required: optional positionals stop argparse
@@ -408,13 +429,14 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("baseline")
     p.add_argument("current")
-    p.add_argument("--max-regression", type=float, default=0.10,
+    p.add_argument("--max-regression", type=loss_fraction, default=0.10,
                    help="fractional Tier A loss vs the rolling baseline "
                         "that fails the gate (0.10)")
     p.add_argument("--epoch-baseline", metavar="PATH", default=None,
                    help="pinned report that is never rolled forward; "
                         "guards against compounding drift")
-    p.add_argument("--max-epoch-regression", type=float, default=0.15,
+    p.add_argument("--max-epoch-regression", type=loss_fraction,
+                   default=0.15,
                    help="fractional Tier A loss vs the epoch baseline that "
                         "fails the gate (0.15)")
     p.add_argument("--state", metavar="PATH", default=None,
