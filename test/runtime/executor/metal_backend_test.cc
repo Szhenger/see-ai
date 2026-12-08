@@ -19,6 +19,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "test/framework/seetest.h"
@@ -2470,6 +2471,106 @@ TEST(MetalBackend, TheLowRankFoldChangesNoTrainingBits) {
             0);
   EXPECT_EQ(fused->run.eval_loss, apart->run.eval_loss);
   EXPECT_TRUE(fused->run.persistent == apart->run.persistent);
+}
+
+TEST(MetalBackend, AGridThatDoesNotFit32BitsIsNotDispatched) {
+  // The dispatcher's thread counts are 32-bit; the proof the backend asks of
+  // every instruction must bound the very grid each form dispatches, or a
+  // count past 2^32 wraps and the kernel writes nothing with no error. An
+  // instruction the proof rejects runs on the CPU backend. Asked of the
+  // proof itself: the smallest such instruction needs a gigabyte arena to
+  // execute.
+  if (Skip()) return;
+  auto tiled_fwd = [](uint64_t B, uint64_t S, uint64_t H, uint64_t d,
+                      uint16_t flags) {
+    UpdateInstruction ins;
+    ins.opcode = static_cast<uint16_t>(OpCode::kAttnFwdTiled);
+    ins.flags = flags;
+    ins.out[1] = PackWords(B, S);
+    ins.out[2] = PackWords(H, d);
+    return ins;
+  };
+  auto packed = [](OpCode op, int word, uint64_t B, uint64_t S, uint64_t H,
+                   uint64_t d, uint16_t flags) {
+    UpdateInstruction ins;
+    ins.opcode = static_cast<uint16_t>(op);
+    ins.flags = flags;
+    ins.out[word] = PackAttnGeometry(B, S, H, d);
+    return ins;
+  };
+  auto cached = [](OpCode op, int word, uint64_t B, uint64_t S, uint64_t H,
+                   uint64_t d) {
+    UpdateInstruction ins;
+    ins.opcode = static_cast<uint16_t>(op);
+    ins.out[word] = PackWords(B, S);
+    ins.out[word + 1] = PackWords(H, d);
+    return ins;
+  };
+  auto gemm = [](OpCode op, uint64_t m, uint64_t n, uint64_t k) {
+    UpdateInstruction ins;
+    ins.opcode = static_cast<uint16_t>(op);
+    ins.out[0] = m;
+    ins.out[1] = n;
+    ins.out[2] = k;
+    return ins;
+  };
+  const uint64_t k25 = uint64_t{1} << 25, k24 = uint64_t{1} << 24;
+  const uint64_t k27 = uint64_t{1} << 27;
+  // Tiled attention at one row a head: the blocked and matrix-tile forms
+  // dispatch a 128-thread group per head, 2^32 threads at 2^25 heads.
+  EXPECT_FALSE(MetalDispatchFits32(tiled_fwd(k25, 1, 1, 1, 0)));
+  EXPECT_FALSE(MetalDispatchFits32(tiled_fwd(k25, 1, 1, 1, kFlagRelaxed)));
+  EXPECT_TRUE(MetalDispatchFits32(tiled_fwd(k25 - 1, 1, 1, 1, 0)));
+  EXPECT_TRUE(MetalDispatchFits32(tiled_fwd(k25 - 1, 1, 1, 1, kFlagRelaxed)));
+  // A head wider than 64 takes the per-row form: 32 threads a row.
+  EXPECT_TRUE(MetalDispatchFits32(tiled_fwd(k25, 1, 1, 65, 0)));
+  EXPECT_FALSE(MetalDispatchFits32(tiled_fwd(k27, 1, 1, 65, 0)));
+  // The packed-geometry members of the family (16-bit fields).
+  const struct {
+    OpCode op;
+    int word;
+  } packed_ops[] = {{OpCode::kAttnFwdTiledSeg, 1},
+                    {OpCode::kAttnDQTiled, 2},
+                    {OpCode::kAttnDKTiled, 2},
+                    {OpCode::kAttnDVTiled, 2}};
+  for (const auto& c : packed_ops)
+    for (const uint16_t flags : {uint16_t{0}, kFlagRelaxed}) {
+      EXPECT_FALSE(
+          MetalDispatchFits32(packed(c.op, c.word, 8192, 1, 4096, 1, flags)));
+      EXPECT_TRUE(
+          MetalDispatchFits32(packed(c.op, c.word, 8192, 1, 4095, 1, flags)));
+    }
+  // The staged skinny GEMMs: a 256-thread group per 8 rows (N <= 8) or 8
+  // columns (M <= 8), 2^32 threads from 2^27 - 7 of them.
+  EXPECT_FALSE(MetalDispatchFits32(gemm(OpCode::kGemmTN, k27 - 7, 8, 9)));
+  EXPECT_TRUE(MetalDispatchFits32(gemm(OpCode::kGemmTN, k27 - 8, 8, 9)));
+  EXPECT_FALSE(MetalDispatchFits32(gemm(OpCode::kGemmNN, 8, k27 - 7, 9)));
+  EXPECT_TRUE(MetalDispatchFits32(gemm(OpCode::kGemmNN, 8, k27 - 8, 9)));
+  // The cached attention family's GEMMs are batched over the heads. Q K^T
+  // and dO V^T (S x S, reduced over d) stage a head's S <= 8 rows: 2^32
+  // threads at 2^24 heads.
+  for (const auto& [op, word] :
+       {std::pair{OpCode::kAttnFwd, 1}, std::pair{OpCode::kAttnDP, 0}}) {
+    EXPECT_FALSE(MetalDispatchFits32(cached(op, word, k24, 1, 1, 16)));
+    EXPECT_TRUE(MetalDispatchFits32(cached(op, word, k24 - 1, 1, 1, 16)));
+  }
+  EXPECT_FALSE(MetalDispatchFits32(
+      packed(OpCode::kAttnFwdSeg, 1, 4096, 1, 4096, 16, 0)));
+  EXPECT_TRUE(MetalDispatchFits32(
+      packed(OpCode::kAttnFwdSeg, 1, 4096, 1, 4095, 16, 0)));
+  // P^T dO and dS^T Q (S x d, reduced over S) stage the S rows at d <= 8,
+  // two groups a head at S = 9: 2^32 threads at 2^23 heads.
+  for (const OpCode op : {OpCode::kAttnDV, OpCode::kAttnDK}) {
+    EXPECT_FALSE(MetalDispatchFits32(cached(op, 0, k24 / 2, 9, 1, 8)));
+    EXPECT_TRUE(MetalDispatchFits32(cached(op, 0, k24 / 2 - 1, 9, 1, 8)));
+  }
+  // Model shapes stay on the GPU.
+  EXPECT_TRUE(MetalDispatchFits32(tiled_fwd(8, 2048, 16, 64, 0)));
+  EXPECT_TRUE(MetalDispatchFits32(tiled_fwd(8, 2048, 16, 64, kFlagRelaxed)));
+  EXPECT_TRUE(MetalDispatchFits32(cached(OpCode::kAttnFwd, 1, 8, 512, 16, 64)));
+  EXPECT_TRUE(MetalDispatchFits32(cached(OpCode::kAttnDQ, 0, 8, 512, 16, 64)));
+  EXPECT_TRUE(MetalDispatchFits32(gemm(OpCode::kGemmNT, 16384, 8, 1024)));
+  EXPECT_TRUE(MetalDispatchFits32(gemm(OpCode::kGemmNN, 16384, 1024, 49152)));
 }
 
 }  // namespace

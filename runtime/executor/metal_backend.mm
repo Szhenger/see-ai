@@ -601,6 +601,42 @@ class MetalBackend final : public ExecutorBackend {
   }
 };
 
+// The thread counts of the dispatch forms that run a threadgroup per block
+// of rows, where the count is not rows * 32. Each is formed here, once, in
+// 64 bits: the dispatch site narrows the value DimsFit32 has bounded, so the
+// proof and the grid cannot disagree.
+
+// A staged skinny GEMM: one kGemmStagedGroup-thread group per 8 rows (or
+// columns) of each batch member. Never below lines * 32, the unstaged
+// forms' count, so bounding it bounds those too.
+constexpr uint64_t StagedGemmThreads(uint64_t batch, uint64_t lines) {
+  return batch * ((lines + 7) / 8) * kGemmStagedGroup;
+}
+
+// The tiled attention family's three forms: under the relaxed permission the
+// matrix-tile form, a kTiledAttnGroup-thread group per 32 rows of a head;
+// else the blocked form, a group per 128 rows; a head wider than the
+// 64-float row registers takes the per-row form, one simdgroup a row.
+enum class TiledAttnForm { kMatrixTile, kBlocked, kPerRow };
+constexpr uint32_t kTiledAttnGroup = 128;
+constexpr TiledAttnForm TiledAttnFormOf(uint64_t d, uint16_t flags) {
+  if (d > 64) return TiledAttnForm::kPerRow;
+  return (flags & up::kFlagRelaxed) ? TiledAttnForm::kMatrixTile
+                                    : TiledAttnForm::kBlocked;
+}
+constexpr uint64_t TiledAttnThreads(TiledAttnForm form, uint64_t B, uint64_t H,
+                                    uint64_t S) {
+  switch (form) {
+    case TiledAttnForm::kMatrixTile:
+      return B * H * ((S + 31) / 32) * kTiledAttnGroup;
+    case TiledAttnForm::kBlocked:
+      return B * H * ((S + 127) / 128) * kTiledAttnGroup;
+    case TiledAttnForm::kPerRow:
+      break;
+  }
+  return B * H * S * 32;
+}
+
 // Dimensions AND the element indices built from them ride 32-bit in the
 // kernels. Plain counts (GEMM M/N/K, elementwise counts, AddBias/ReduceRows
 // rows x cols) and every index product (M·K, K·N, M·N; B·H·S·S for the
@@ -609,15 +645,20 @@ class MetalBackend final : public ExecutorBackend {
 // products are not. A wider plan — one that could not exist on the devices
 // this targets — takes the CPU path for that instruction.
 //
-// The grids are part of the proof (review 2026-11-25): a kernel that runs
-// one simdgroup a row is dispatched over rows * 32 threads, a 32-bit count
-// like every other, and only the tiled attention cases bounded it. A norm,
-// a loss, a softmax or a skinny GEMM over 2^27 rows or more — admitted
-// while its rows * cols fit — wrapped its grid and left outputs unwritten
-// with no error. kLanes is that factor.
+// The grids are part of the proof: a thread count is a 32-bit quantity like
+// every other, and one that wraps dispatches a near-empty grid that leaves
+// outputs unwritten with no error. A kernel that runs one simdgroup a row
+// is dispatched over rows * kLanes threads; the forms that dispatch a
+// threadgroup per block of rows take their count from the functions above,
+// the ones their dispatch sites narrow.
 bool DimsFit32(up::OpCode op, const up::UpdateInstruction& ins) {
   constexpr uint64_t kMax = 0xFFFFFFFFu;
   constexpr uint64_t kLanes = 32;
+  const auto tiled_fits = [&ins](uint64_t B, uint64_t S, uint64_t H,
+                                 uint64_t d) {
+    return B * S * H * d <= kMax &&
+           TiledAttnThreads(TiledAttnFormOf(d, ins.flags), B, H, S) <= kMax;
+  };
   switch (op) {
     case up::OpCode::kGemmNN:
     case up::OpCode::kGemmNT:
@@ -630,23 +671,27 @@ bool DimsFit32(up::OpCode op, const up::UpdateInstruction& ins) {
       return ins.out[0] <= kMax && ins.out[1] <= kMax && ins.out[2] <= kMax &&
              ins.out[0] * ins.out[1] <= kMax &&
              ins.out[0] * ins.out[2] <= kMax &&
-             ins.out[2] * ins.out[1] <= kMax && ins.out[0] * kLanes <= kMax &&
-             ins.out[1] * kLanes <= kMax && ins.out[2] * kLanes <= kMax;
+             ins.out[2] * ins.out[1] <= kMax &&
+             StagedGemmThreads(1, ins.out[0]) <= kMax &&
+             StagedGemmThreads(1, ins.out[1]) <= kMax &&
+             ins.out[2] * kLanes <= kMax;
     case up::OpCode::kRopeFwd:
     case up::OpCode::kRopeBwd:
       return up::HighWord(ins.out[0]) * up::LowWord(ins.out[0]) *
                  up::HighWord(ins.out[1]) * up::LowWord(ins.out[1]) <=
              kMax;
+    // The cached attention family: its GEMMs are batched over the B * H
+    // heads with S rows each, staged or a simdgroup a row.
     case up::OpCode::kAttnFwd: {
       const uint64_t B = up::HighWord(ins.out[1]), S = up::LowWord(ins.out[1]);
       const uint64_t H = up::HighWord(ins.out[2]), d = up::LowWord(ins.out[2]);
       return B * H * S * S <= kMax && B * S * H * d <= kMax &&
-             B * H * S * kLanes <= kMax;
+             StagedGemmThreads(B * H, S) <= kMax;
     }
     case up::OpCode::kAttnFwdSeg: {
       const up::AttnGeometry g = up::UnpackAttnGeometry(ins.out[1]);
       return g.B * g.H * g.S * g.S <= kMax && g.B * g.S * g.H * g.d <= kMax &&
-             g.B * g.H * g.S * kLanes <= kMax;
+             StagedGemmThreads(g.B * g.H, g.S) <= kMax;
     }
     case up::OpCode::kSegmentStarts:
       return up::HighWord(ins.out[0]) * up::LowWord(ins.out[0]) <= kMax;
@@ -657,7 +702,7 @@ bool DimsFit32(up::OpCode op, const up::UpdateInstruction& ins) {
       const uint64_t B = up::HighWord(ins.out[0]), S = up::LowWord(ins.out[0]);
       const uint64_t H = up::HighWord(ins.out[1]), d = up::LowWord(ins.out[1]);
       return B * H * S * S <= kMax && B * S * H * d <= kMax &&
-             B * H * S * kLanes <= kMax;
+             StagedGemmThreads(B * H, S) <= kMax;
     }
     case up::OpCode::kSoftmaxXEntFwd:
     case up::OpCode::kSoftmaxXEntBwd:
@@ -702,23 +747,19 @@ bool DimsFit32(up::OpCode op, const up::UpdateInstruction& ins) {
       return ins.out[0] <= kMax;
     case up::OpCode::kRopeTable:
       return up::HighWord(ins.out[0]) * up::LowWord(ins.out[0]) <= kMax;
-    // The tiled family: one simdgroup per row, no S x S matrix anywhere.
-    case up::OpCode::kAttnFwdTiled: {
-      const uint64_t B = up::HighWord(ins.out[1]), S = up::LowWord(ins.out[1]);
-      const uint64_t H = up::HighWord(ins.out[2]), d = up::LowWord(ins.out[2]);
-      return B * S * H * d <= kMax && B * H * S * 32 <= kMax;
-    }
+    // The tiled family: no S x S matrix anywhere.
+    case up::OpCode::kAttnFwdTiled:
+      return tiled_fits(up::HighWord(ins.out[1]), up::LowWord(ins.out[1]),
+                        up::HighWord(ins.out[2]), up::LowWord(ins.out[2]));
     case up::OpCode::kAttnDQTiled:
     case up::OpCode::kAttnDKTiled:
     case up::OpCode::kAttnDVTiled: {
       const auto geo = up::UnpackAttnGeometry(ins.out[2]);
-      return geo.B * geo.S * geo.H * geo.d <= kMax &&
-             geo.B * geo.H * geo.S * 32 <= kMax;
+      return tiled_fits(geo.B, geo.S, geo.H, geo.d);
     }
     case up::OpCode::kAttnFwdTiledSeg: {  // v26: the packed word in out[1]
       const auto geo = up::UnpackAttnGeometry(ins.out[1]);
-      return geo.B * geo.S * geo.H * geo.d <= kMax &&
-             geo.B * geo.H * geo.S * 32 <= kMax;
+      return tiled_fits(geo.B, geo.S, geo.H, geo.d);
     }
     case up::OpCode::kEmbedFwd:
       return ins.out[0] * up::LowWord(ins.out[1]) <= kMax &&
@@ -1193,10 +1234,12 @@ void MetalBackend::DispatchGemm(Pipe pipe, KArgs a, bool at, bool bt,
   if (a.n <= kGemmSkinnyKernelDim) {
     if (at)  // A[k, m] with the lanes striding k: stage it (F7 step 3)
       Dispatch(static_cast<Pipe>(pipe + kGemmRowsTg), a,
-               a.batch * ((a.m + 7) / 8) * kGemmStagedGroup, kGemmStagedGroup);
+               static_cast<uint32_t>(StagedGemmThreads(a.batch, a.m)),
+               kGemmStagedGroup);
     else if (bt && rows_tgb_)  // B[n, k]: N rows per k — stage the block
       Dispatch(static_cast<Pipe>(pipe + kGemmRowsTgB), a,
-               a.batch * ((a.m + 7) / 8) * kGemmStagedGroup, kGemmStagedGroup);
+               static_cast<uint32_t>(StagedGemmThreads(a.batch, a.m)),
+               kGemmStagedGroup);
     else
       Dispatch(static_cast<Pipe>(pipe + kGemmRows), a, a.batch * a.m * 32u,
                kElementwiseGroup);
@@ -1208,7 +1251,8 @@ void MetalBackend::DispatchGemm(Pipe pipe, KArgs a, bool at, bool bt,
                kElementwiseGroup);
     else if (!bt)  // B[k, n] with the lanes striding k: stage it
       Dispatch(static_cast<Pipe>(pipe + kGemmColsGTg), a,
-               a.batch * ((a.n + 7) / 8) * kGemmStagedGroup, kGemmStagedGroup);
+               static_cast<uint32_t>(StagedGemmThreads(a.batch, a.n)),
+               kGemmStagedGroup);
     else
       Dispatch(static_cast<Pipe>(pipe + kGemmColsG), a, a.batch * a.n * 32u,
                kElementwiseGroup);
@@ -2189,15 +2233,15 @@ std::expected<void, std::string> MetalBackend::EncodeAttention(
       // it, the products on simdgroup_matrix tiles, 32 rows a threadgroup;
       // else the blocked form (F3 step 2) for head widths the 64-float row
       // registers cover; wider heads take the per-row form either way.
-      if (a.D <= 64u && (ins.flags & up::kFlagRelaxed)) {
-        Dispatch(kPAttnFwdTiledMma, a, a.B * a.H * ((a.S + 31u) / 32u) * 128u,
-                 128u);
+      const TiledAttnForm form = TiledAttnFormOf(a.D, ins.flags);
+      const uint32_t threads = U32(TiledAttnThreads(form, a.B, a.H, a.S));
+      if (form == TiledAttnForm::kMatrixTile) {
+        Dispatch(kPAttnFwdTiledMma, a, threads, kTiledAttnGroup);
         ++relaxed_executions_;
-      } else if (a.D <= 64u) {
-        Dispatch(kPAttnFwdTiledBlk, a, a.B * a.H * ((a.S + 127u) / 128u) * 128u,
-                 128u);
+      } else if (form == TiledAttnForm::kBlocked) {
+        Dispatch(kPAttnFwdTiledBlk, a, threads, kTiledAttnGroup);
       } else {
-        Dispatch(kPAttnFwdTiled, a, a.B * a.H * a.S * 32u, kElementwiseGroup);
+        Dispatch(kPAttnFwdTiled, a, threads, kElementwiseGroup);
       }
       return {};
     }
@@ -2217,22 +2261,24 @@ std::expected<void, std::string> MetalBackend::EncodeAttention(
       a.D = U32(geo.d);
       a.f[0] = 1.0f / std::sqrt(static_cast<float>(a.D));
       a.flags = TiledRowsVectorizable(a);
-      if (a.D <= 64u && (ins.flags & up::kFlagRelaxed)) {
+      const TiledAttnForm form = TiledAttnFormOf(a.D, ins.flags);
+      const uint32_t threads = U32(TiledAttnThreads(form, a.B, a.H, a.S));
+      if (form == TiledAttnForm::kMatrixTile) {
         Dispatch(op == up::OpCode::kAttnDQTiled   ? kPAttnDQTiledMma
                  : op == up::OpCode::kAttnDKTiled ? kPAttnDKTiledMma
                                                   : kPAttnDVTiledMma,
-                 a, a.B * a.H * ((a.S + 31u) / 32u) * 128u, 128u);
+                 a, threads, kTiledAttnGroup);
         ++relaxed_executions_;
-      } else if (a.D <= 64u) {
+      } else if (form == TiledAttnForm::kBlocked) {
         Dispatch(op == up::OpCode::kAttnDQTiled   ? kPAttnDQTiledBlk
                  : op == up::OpCode::kAttnDKTiled ? kPAttnDKTiledBlk
                                                   : kPAttnDVTiledBlk,
-                 a, a.B * a.H * ((a.S + 127u) / 128u) * 128u, 128u);
+                 a, threads, kTiledAttnGroup);
       } else {
         Dispatch(op == up::OpCode::kAttnDQTiled   ? kPAttnDQTiled
                  : op == up::OpCode::kAttnDKTiled ? kPAttnDKTiled
                                                   : kPAttnDVTiled,
-                 a, a.B * a.H * a.S * 32u, kElementwiseGroup);
+                 a, threads, kElementwiseGroup);
       }
       return {};
     }
@@ -2625,6 +2671,10 @@ MetalDeviceInfo DescribeMetalDevice() {
 std::expected<std::unique_ptr<ExecutorBackend>, std::string>
 CreateMetalBackend() {
   return MetalBackend::Create();
+}
+
+bool MetalDispatchFits32(const up::UpdateInstruction& ins) {
+  return DimsFit32(static_cast<up::OpCode>(ins.opcode), ins);
 }
 
 }  // namespace seeml::update_rt

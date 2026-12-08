@@ -44,6 +44,12 @@ MetalDeviceInfo DescribeMetalDevice();
 [[nodiscard]] std::expected<std::unique_ptr<ExecutorBackend>, std::string>
 CreateMetalBackend();
 
+/// Whether every 32-bit quantity the Metal backend forms to dispatch `ins` —
+/// the kernels' dimensions and index products, and the thread grid — fits.
+/// The backend asks it of every instruction: one that does not fit runs on
+/// the CPU backend instead, never on a wrapped grid. False without Metal.
+bool MetalDispatchFits32(const update::UpdateInstruction& ins);
+
 }  // namespace seeml::update_rt
 
 #endif  // SEEML_RUNTIME_EXECUTOR_METAL_BACKEND_H_
