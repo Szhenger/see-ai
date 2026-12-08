@@ -21,6 +21,7 @@
 #include "compiler/frontend/egressor/model_writer.h"
 #include "compiler/frontend/ingressor/model_reader.h"
 #include "runtime/executor/update_kernels.h"
+#include "runtime/loader/plan_loader.h"
 #include "runtime/pipeline/dataset.h"
 #include "source/contract/split.h"
 #include "source/identity/hash.h"
@@ -1639,6 +1640,105 @@ TEST(UpdateCompiler, TheDataPathPinsThePlanToTheCanonicalCorpus) {
   EXPECT_ERROR_CONTAINS(
       UpdateCompiler(feature_cfg).Compile(MakeMlp(kInDim, kHidden, kOutDim, 3)),
       "carries no labels, but the loss stages class-index labels");
+}
+
+/// A [rows, dim] embedding table named `name`.
+SmfTensor EmbeddingTable(const std::string& name, int64_t rows, int64_t dim) {
+  SmfTensor t{.name = name, .dims = {rows, dim}, .is_const = true};
+  t.data = seeml::testing::AsPayload(seeml::testing::RandnVector(
+      static_cast<size_t>(rows * dim), /*seed=*/5, 0.5f));
+  t.byte_size = t.data.size();
+  return t;
+}
+
+/// The tiny token decoder (head `classes` wide) whose table `emb` has
+/// `rows` rows and, when `second_rows` is not zero, with a second table
+/// `emb2` gathered from the same ids and added to the first.
+SmfModel TokenDecoderWithTables(int64_t classes, int64_t rows,
+                                int64_t second_rows) {
+  const int64_t dim = 8;
+  SmfModel m = seeml::testing::MakeTinyTokenDecoder(classes, dim, /*heads=*/2,
+                                                    /*seq=*/4, /*ffn=*/16, 41);
+  for (SmfTensor& t : m.tensors)
+    if (t.name == "emb") t = EmbeddingTable("emb", rows, dim);
+  if (second_rows == 0) return m;
+  m.tensors.push_back(EmbeddingTable("emb2", second_rows, dim));
+  for (size_t i = 1; i < m.ops.size(); ++i)
+    for (std::string& in : m.ops[i].inputs)
+      if (in == "e") in = "e_sum";
+  m.ops.insert(m.ops.begin() + 1,
+               {{SmfOpKind::kEmbedding, "embed2", {"x", "emb2"}, "e2"},
+                {SmfOpKind::kAdd, "embed_sum", {"e", "e2"}, "e_sum"}});
+  return m;
+}
+
+TEST(UpdateCompiler, TokenIdsAreHeldBelowTheNarrowestTableOfThePlan) {
+  // The device bounds a token id by the narrowest embedding table any
+  // program of the plan gathers from (and the narrowest softmax); a corpus
+  // the compiler pins must pass that bound, or it pins one no run accepts.
+  const int64_t classes = 50, narrow = 10, seq = 4, batch = 16;
+  seeml::testing::ScopedTempDir dir;
+  auto corpus = [&](const char* name, int32_t ids_below) -> std::string {
+    std::vector<int32_t> ids(8 * (seq + 1));
+    for (size_t i = 0; i < ids.size(); ++i)
+      ids[i] = static_cast<int32_t>((42 + 7 * i) % ids_below);
+    auto ds = seeml::update_rt::Dataset::FromTokens(ids, 8, seq, {}, 0);
+    if (!ds || !ds->SaveToFile(dir.File(name))) return "/nonexistent.sds";
+    return dir.File(name);
+  };
+  const std::string wide = corpus("wide.sds", classes);  // id 42 first
+  const std::string low = corpus("low.sds", narrow);
+  const SmfModel one_table = TokenDecoderWithTables(classes, classes, 0);
+  const SmfModel small_first = TokenDecoderWithTables(classes, narrow, classes);
+  const SmfModel small_last = TokenDecoderWithTables(classes, classes, narrow);
+  SmfModel small_teacher = TokenDecoderWithTables(classes, narrow, 0);
+  UpdateConfig cfg = BaseConfig(batch);
+  UpdateConfig distill = cfg;
+  distill.loss = LossKind::kKLDistill;
+
+  // Ids up to the head's width: fine for one full table, refused for a
+  // narrower table wherever the op list names it, the teacher's included.
+  cfg.data_path = distill.data_path = wide;
+  EXPECT_OK(UpdateCompiler(cfg).Compile(one_table));
+  for (const auto& [model, table] :
+       {std::pair{&small_first, "emb"}, std::pair{&small_last, "emb2"}}) {
+    const auto refused = UpdateCompiler(cfg).Compile(*model);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_STR_CONTAINS(refused.error(),
+                        "Corpus: Dataset: token id 42 at position 0 outside "
+                        "[0, 10): the narrowest the ids index is embedding "
+                        "table '" +
+                            std::string(table) + "' [10 rows]");
+  }
+  EXPECT_ERROR_CONTAINS(
+      UpdateCompiler(distill).Compile(one_table, &small_teacher),
+      "outside [0, 10): the narrowest the ids index is the teacher's "
+      "embedding table 'emb' [10 rows]");
+  // The head, when it is the narrowest, is named the same way.
+  EXPECT_ERROR_CONTAINS(
+      UpdateCompiler(cfg).Compile(TokenDecoderWithTables(narrow, classes, 0)),
+      "outside [0, 10): the narrowest the ids index is the head [10 classes]");
+
+  // Ids every table holds compile, and the bound the device reads off the
+  // plan's instructions is the one the corpus was held to.
+  cfg.data_path = distill.data_path = low;
+  for (const SmfModel* model : {&one_table, &small_first, &small_last}) {
+    ASSERT_OK_AND_ASSIGN(CompiledUpdate c, UpdateCompiler(cfg).Compile(*model));
+    ASSERT_OK_AND_ASSIGN(
+        seeml::update_rt::DecodedPlan decoded,
+        seeml::update_rt::DecodePlan(c.plan.data(), c.plan.size()));
+    EXPECT_EQ(decoded.vocab_bound,
+              model == &one_table ? uint64_t{50} : uint64_t{10});
+  }
+  ASSERT_OK_AND_ASSIGN(CompiledUpdate taught, UpdateCompiler(distill).Compile(
+                                                  one_table, &small_teacher));
+  ASSERT_OK_AND_ASSIGN(
+      seeml::update_rt::DecodedPlan decoded,
+      seeml::update_rt::DecodePlan(taught.plan.data(), taught.plan.size()));
+  EXPECT_EQ(decoded.vocab_bound, 10u);
+  // Without a corpus there is nothing to hold: a narrower teacher compiles.
+  distill.data_path.clear();
+  EXPECT_OK(UpdateCompiler(distill).Compile(one_table, &small_teacher));
 }
 
 /// A byte vocabulary (id = byte) with one special EOS token, `<eos>` (id

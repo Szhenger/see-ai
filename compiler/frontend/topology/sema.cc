@@ -564,8 +564,14 @@ std::expected<void, std::string> ShapeWalk::VerifyOp(const SmfOp& op) {
               **tokens, **table);
           !ok)
         return std::unexpected(ok.error());
+      // Every gather reads the same ids (CheckEmbedding), so the narrowest
+      // table bounds them.
+      if (const auto rows = static_cast<uint64_t>((*table)->dims.at(0));
+          topo.embedding_ops == 0 || rows < topo.vocabulary) {
+        topo.vocabulary = rows;
+        topo.vocabulary_table = op.inputs[1];
+      }
       ++topo.embedding_ops;
-      topo.vocabulary = static_cast<uint64_t>((*table)->dims.at(0));
       Emit(op, sir::Shape{(*tokens)->dims.at(0), (*table)->dims.at(1)});
       break;
     }
@@ -761,8 +767,9 @@ std::expected<void, std::string> VerifyCrossInputs(const SmfModel& student,
   }
 
   // The tokenizer section (SMF v7): its vocabulary is the id space the
-  // corpus will carry, so it must be the embedding table's rows and the
-  // head's width — the ids index the one, the next-token labels the other.
+  // corpus will carry, so it must be the embedding table's rows (the
+  // narrowest table's, when several gather from the ids) and the head's
+  // width — the ids index the one, the next-token labels the other.
   if (!student.tokenizer.empty()) {
     // The head is read by the section's own reader (size, magic and
     // version proven there); the encoder refuses the rest by name when a

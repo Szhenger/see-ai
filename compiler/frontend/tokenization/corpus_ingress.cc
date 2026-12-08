@@ -121,12 +121,17 @@ void FillCommon(const Dataset& ds, const sema::Topology& topology,
 /// What the feeder contract will hold the corpus to, held here first, in
 /// this stage's words: the tokenizer identity (D9), the geometry, the
 /// labels the loss stages, and every id below the bound the device applies
-/// — the narrowest of the embedding table and the head. The device's own
-/// rule (CorpusGeometryViolation) runs again over the finished header, so
-/// nothing can slip between the two statements.
+/// — the narrowest of every embedding table the plan gathers from (the
+/// student's and, with `teacher`, the teacher's) and the head. The
+/// geometry half is the device's own rule (CorpusGeometryViolation), run
+/// again over the finished header; the id bound is restated here from the
+/// models, where the device reads it off the plan's instructions
+/// (VocabBound and NarrowestSoftmax in runtime/loader/plan_loader.cc,
+/// joined by VerifyFeederContract), so the two must name the same tables.
 std::expected<void, std::string> HoldToModel(const Dataset& ds,
                                              const SmfModel& model,
                                              const sema::Topology& topology,
+                                             const sema::Topology* teacher,
                                              PlanLabels labels) {
   const uint64_t model_tok = model.TokenizerHash();
   if (model_tok != 0 && ds.tokenizer_hash() != 0 &&
@@ -143,14 +148,29 @@ std::expected<void, std::string> HoldToModel(const Dataset& ds,
       return CorpusError("the corpus holds " + std::to_string(ds.input_dim()) +
                          "-token records; the model's seq_len is " +
                          std::to_string(model.seq_len));
-    // Token ids index the embedding rows and, as next-token labels, the
-    // head's columns: bounded by the narrower, as the device bounds them.
-    uint64_t bound = topology.vocabulary;
-    if (labels.kind == 1 && labels.width != 0 &&
-        (bound == 0 || labels.width < bound))
-      bound = labels.width;
+    // Token ids index the rows of every embedding table in the plan and,
+    // as next-token labels, the head's columns: bounded by the narrowest,
+    // as the device bounds them.
+    uint64_t bound = 0;
+    std::string narrowest;
+    const auto narrow = [&](uint64_t width, std::string what) {
+      if (width == 0 || (bound != 0 && width >= bound)) return;
+      bound = width;
+      narrowest = std::move(what);
+    };
+    const auto table = [](const sema::Topology& t) {
+      return "embedding table '" + t.vocabulary_table + "' [" +
+             std::to_string(t.vocabulary) + " rows]";
+    };
+    narrow(topology.vocabulary, table(topology));
+    if (teacher)
+      narrow(teacher->vocabulary, "the teacher's " + table(*teacher));
+    if (labels.kind == 1)
+      narrow(labels.width,
+             "the head [" + std::to_string(labels.width) + " classes]");
     if (auto ok = ds.ValidateClassLabels(bound); !ok)
-      return CorpusError(ok.error());
+      return CorpusError(ok.error() + ": the narrowest the ids index is " +
+                         narrowest);
     return {};
   }
   if (ds.input_kind() != 0)
@@ -221,8 +241,9 @@ PlanLabels LabelsOf(LossKind loss, uint64_t width) {
 
 std::expected<CorpusIngress, std::string> IngestCorpus(
     const std::string& path, const SmfModel& model,
-    const sema::Topology& topology, PlanLabels labels, uint64_t rows_per_step,
-    uint64_t steps, SplitRequest split) {
+    const sema::Topology& topology, const sema::Topology* teacher,
+    PlanLabels labels, uint64_t rows_per_step, uint64_t steps,
+    SplitRequest split) {
   const std::string ext = Extension(path);
   CorpusIngress out;
   // The document separator of the model's tokenizer section, when it names
@@ -237,7 +258,7 @@ std::expected<CorpusIngress, std::string> IngestCorpus(
     // by that hash. Nothing is read twice or written back.
     auto ds = Dataset::LoadFromFile(path);
     if (!ds) return CorpusError(ds.error());
-    if (auto ok = HoldToModel(*ds, model, topology, labels); !ok)
+    if (auto ok = HoldToModel(*ds, model, topology, teacher, labels); !ok)
       return std::unexpected(ok.error());
     out.from_sds = true;
     out.shape = ShapeOf(*ds, ds->content_hash());
@@ -296,7 +317,7 @@ std::expected<CorpusIngress, std::string> IngestCorpus(
       Dataset::FromTokens(std::move(ingest->ids), m.windows, model.seq_len,
                           std::move(ingest->mask), tokenizer_hash);
   if (!ds) return CorpusError(ds.error());
-  if (auto ok = HoldToModel(*ds, model, topology, labels); !ok)
+  if (auto ok = HoldToModel(*ds, model, topology, teacher, labels); !ok)
     return std::unexpected(ok.error());
 
   out.from_sds = false;

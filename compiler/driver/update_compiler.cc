@@ -405,6 +405,7 @@ Status Compilation::IngestData() {
   if (!config_.data_path.empty()) {
     auto c = tokenization::IngestCorpus(
         config_.data_path, source, *topology,
+        teacher_topology ? &*teacher_topology : nullptr,
         tokenization::LabelsOf(
             config_.loss, static_cast<uint64_t>(topology->output.dims.at(1))),
         static_cast<uint64_t>(batch) * config_.grad_accum_steps,
