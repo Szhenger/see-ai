@@ -184,6 +184,10 @@ with the reference arm exact: `cpp_relaxed_executed`, from the probe's
 trace; an exact-vs-exact diff vouches for nothing, F42) to the certified
 tolerances; `verify --source` refuses another model file. The certificate carries the worst relative error
 per site and per opcode within a site.
+`verify` and `pack_update.py` re-derive the verdict from the evidence the
+certificate records, by the rule `certify` grants under, so a document
+that says granted over measurements that refuse, or over none, is refused
+(the certificate is unkeyed: a check against accident, not forgery).
 `pack_update.py` refuses to package a plan beside a certificate that does
 not vouch for it, so a recompile voids a certificate loudly. Since plan
 v18 the certifier also prices the `gemm.relaxed` site — the frozen-weight

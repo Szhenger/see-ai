@@ -49,7 +49,10 @@ loss 1e-3 — F2's acceptance line), with every other site measured as
 evidence and not enforced, since every backend runs it exact. It binds to the plan by
 SHA-256 and by the plan's own sealed hash, and to the corpus by SHA-256; it
 carries a digest of itself; given --source, it binds to the source model
-by SHA-256 too. `verify` re-checks all of that against a plan, and,
+by SHA-256 too. `verify` re-checks all of that against a plan and
+re-derives the verdict from the recorded evidence, by the rule `certify`
+granted under (a document that says granted over measurements that refuse,
+or over none, does not verify), and,
 given the measured deviations of a real relaxed run (--observed, a
 frontier_exec.py diff report of the same plan bytes), that they are
 inside the certified tolerances. tool/pack_update.py refuses to package
@@ -67,7 +70,10 @@ numerics_certificate.attest: one fixed line naming the plan's SHA-256, the
 plan's seal and the certificate file's SHA-256. It is what the package's
 build.sh — POSIX sh on the device, no JSON parser — checks, whole, before
 it compiles the plan's seal into the runner; a refusal has none (and
-removes a stale one), so no document that says "refused" builds.
+removes a stale one), so no document that says "refused" builds. Neither
+file is keyed: they hold the rule against accident — a stale, edited or
+mismatched file — not against someone who writes consistent evidence, or
+the line, by hand (docs/formats.md).
 
 Usage:
     certify_numerics.py certify PLAN_OR_PACKAGE --corpus c.sds
@@ -670,30 +676,12 @@ def cmd_certify(args):
                         val_rel_dev=rel(rlx["val_final"], ref["val_final"]))
 
     sites = arms["reference"].sites
-    flagged = flagged_sites(plan)
+    # The flagged contract enforces the sites a kFlagRelaxed instruction was
+    # measured at; one that never ran is left out, and `uncovered_sites`
+    # then refuses the plan that carries it.
     measured = arms["reference"].flagged_measured
     enforced = (sorted(sites) if family == FAMILY
-                else [s for s in flagged if s in sites])
-    reasons = []
-    if not sites:
-        reasons.append("the plan has no reduction site to relax")
-    elif family == FLAGGED_FAMILY and any(s not in measured for s in flagged):
-        reasons.append("a relaxed instruction never ran in the free run, so "
-                       "its site was not measured: raise --steps")
-    for name in enforced:
-        stat = sites[name]
-        tolerance = gemm_tol if name == RELAXED_GEMM_SITE else site_tol
-        if not stat["observed_rel"] <= tolerance:
-            reasons.append(f"{name}: observed relative error "
-                           f"{stat['observed_rel']:.3e} exceeds "
-                           f"{tolerance:.1e}")
-    for key in ("loss_max_rel_dev", "val_rel_dev"):
-        if key in free_run and not free_run[key] <= loss_tol:
-            reasons.append(f"{key} {free_run[key]:.3e} exceeds "
-                           f"{loss_tol:.1e}")
-    if ref["gate_improved"] != rlx["gate_improved"]:
-        reasons.append("the update gate decides differently under the two "
-                       "contracts")
+                else [s for s in flagged_sites(plan) if s in measured])
 
     cert = {
         "schema": CERT_SCHEMA, "kind": CERT_KIND,
@@ -724,10 +712,8 @@ def cmd_certify(args):
         "tolerances": {"site_rel": site_tol,
                        "relaxed_gemm_rel": gemm_tol,
                        "loss_rel": loss_tol},
-        "verdict": "refused" if reasons else "granted",
-        "reasons": reasons,
     }
-    cert["digest"] = self_digest(cert)
+    reasons = conclude(cert, plan_path)["reasons"]
 
     print(f"certify_numerics: contract {family} over "
           f"{len(enforced)} enforced site(s)")
@@ -765,6 +751,98 @@ def cmd_certify(args):
         print("certify_numerics: attested — wrote "
               f"{write_attestation(out, plan_path)}")
     return 3 if reasons else 0
+
+
+def measurement(value):
+    """A recorded measurement as a number; NaN — which no tolerance admits —
+    for one that is absent or not a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return math.nan
+    return value
+
+
+def refusal_reasons(cert):
+    """Every reason the evidence `cert` records does not support a grant
+    under the tolerances it states (empty = it does). The grant rule's one
+    owner: `certify` takes its verdict from it and `check_certificate`
+    holds a document that says "granted" to it, so a verdict is never
+    taken on the document's word. A function of the document alone; what
+    the plan adds is `uncovered_sites`. A measurement that is missing or
+    not finite refuses."""
+    contract, evidence = cert["contract"], cert["evidence"]
+    tolerances = cert["tolerances"]
+    sites, free_run = evidence.get("sites"), evidence.get("free_run")
+    if not isinstance(sites, dict) or not isinstance(free_run, dict):
+        return ["the certificate records no site measurements or no free "
+                "run: there is no evidence for a verdict"]
+    reasons = []
+    if not sites:
+        reasons.append("the plan has no reduction site to relax")
+    enforced = contract["sites"]
+    if contract["family"] == FAMILY and sorted(enforced) != sorted(sites):
+        reasons.append(f"the {FAMILY} contract enforces every measured "
+                       "site, and the certificate's enforced sites are not "
+                       "its measured ones")
+    for name in enforced:
+        stat = sites.get(name)
+        if not (isinstance(stat, dict) and
+                measurement(stat.get("instances")) > 0):
+            reasons.append(f"{name}: an enforced site that was never "
+                           "measured")
+            continue
+        observed = measurement(stat.get("observed_rel"))
+        tolerance = measurement(tolerances.get(
+            "relaxed_gemm_rel" if name == RELAXED_GEMM_SITE else "site_rel"))
+        if not observed <= tolerance:
+            reasons.append(f"{name}: observed relative error "
+                           f"{observed:.3e} exceeds {tolerance:.1e}")
+    loss_tol = measurement(tolerances.get("loss_rel"))
+    # A run with no validation split records no val_rel_dev.
+    for key in ("loss_max_rel_dev", "val_rel_dev"):
+        if key == "val_rel_dev" and key not in free_run:
+            continue
+        deviation = measurement(free_run.get(key))
+        if not deviation <= loss_tol:
+            reasons.append(f"{key} {deviation:.3e} exceeds {loss_tol:.1e}")
+    gates = [free_run.get("gate_improved_reference"),
+             free_run.get("gate_improved_relaxed")]
+    if not all(isinstance(gate, bool) for gate in gates):
+        reasons.append("the free run records no update-gate verdict for "
+                       "both contracts")
+    elif gates[0] != gates[1]:
+        reasons.append("the update gate decides differently under the two "
+                       "contracts")
+    return reasons
+
+
+def uncovered_sites(cert, plan_path):
+    """Every relaxed site of the plan at `plan_path` that `cert` does not
+    enforce, as a sentence each (v18 / v20): a plan whose train / step
+    programs carry relaxed instructions is vouched for only by a
+    certificate that priced every one of their sites — gemm.relaxed for
+    the GEMMs, each attention opcode's own site for the tiled family."""
+    with open(plan_path, "rb") as f:
+        opcodes = fx.formats.relaxed_opcodes(f)
+    needed = {}
+    for op in opcodes:
+        name = (RELAXED_GEMM_SITE if op in fx.formats.RELAXED_GEMM_OPCODES
+                else fx.OPCODES.get(op, str(op)))
+        needed[name] = needed.get(name, 0) + 1
+    return [f"the plan carries {count} relaxed instruction(s) at the {name} "
+            "site the certificate does not cover"
+            for name, count in sorted(needed.items())
+            if name not in cert["contract"]["sites"]]
+
+
+def conclude(cert, plan_path):
+    """Gives a certificate document its verdict, reasons and digest: granted
+    exactly when its evidence supports a grant (`refusal_reasons`) and it
+    covers every relaxed site of its plan (`uncovered_sites`). Returns
+    `cert`."""
+    cert["reasons"] = refusal_reasons(cert) + uncovered_sites(cert, plan_path)
+    cert["verdict"] = "refused" if cert["reasons"] else "granted"
+    cert["digest"] = self_digest(cert)
+    return cert
 
 
 def strength_problems(cert):
@@ -912,23 +990,15 @@ def check_certificate(cert, plan_path, corpus_path=None, source_path=None):
         # F2 #206: a tolerance above its ceiling, or a free run below the
         # floor, is a refusal here — not a NOTE where the binary is built.
         problems.extend(strength_problems(cert))
-        # v18 / v20: a plan whose train / step programs carry relaxed
-        # instructions is vouched for only by a certificate that priced
-        # every one of their sites — gemm.relaxed for the GEMMs, each
-        # attn.*.tiled site for the tiled attention family.
-        with open(plan_path, "rb") as f:
-            opcodes = fx.formats.relaxed_opcodes(f)
-        needed = {}
-        for op in opcodes:
-            name = (RELAXED_GEMM_SITE
-                    if op in fx.formats.RELAXED_GEMM_OPCODES
-                    else fx.OPCODES.get(op, str(op)))
-            needed[name] = needed.get(name, 0) + 1
-        for name, count in sorted(needed.items()):
-            if name not in cert["contract"]["sites"]:
-                problems.append(f"the plan carries {count} relaxed "
-                                f"instruction(s) at the {name} site the "
-                                "certificate does not cover")
+        problems.extend(uncovered_sites(cert, plan_path))
+        # The verdict is the evidence's, not the document's: a "granted"
+        # over measurements that refuse, or over none, is not a grant.
+        if cert["verdict"] == "granted":
+            unsupported = refusal_reasons(cert)
+            if unsupported:
+                problems.append("the certificate says granted and its own "
+                                "evidence does not: " +
+                                "; ".join(unsupported))
     except (KeyError, TypeError, AttributeError) as e:
         # AttributeError: a section that is not the object it should be
         # (`"tolerances": []` has no .items()) is a malformed document, not

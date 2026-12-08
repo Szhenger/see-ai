@@ -357,7 +357,8 @@ def parse_args(argv: Sequence[str]) -> Options:
 def check_certificate(package_dir: str, plan_path: str) -> Optional[dict]:
     """None when the package carries no numerics certificate (every exact
     package); else its summary for the report. A certificate that does not
-    verify — issued for another plan, edited, a refusal, or weaker than a
+    verify — issued for another plan, edited, a refusal, a "granted" its
+    own recorded evidence does not support, or weaker than a
     certificate may be (a tolerance above its ceiling, a free run below the
     floor: F2 #206) — is a packaging error: recompiling a plan silently
     voids what was certified about it.

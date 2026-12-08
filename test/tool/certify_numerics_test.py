@@ -43,7 +43,17 @@ def run(module, argv):
     return status, buf.getvalue()
 
 
-def granted(plan_path, **over):
+def measured(observed_rel=1e-7):
+    """One site's lockstep evidence."""
+    return {"instances": 3, "observed_rel": observed_rel, "bound_rel": 1e-6,
+            "by_opcode": {}}
+
+
+def certificate(plan_path, **over):
+    """A certificate over stated evidence, concluded as `certify` concludes
+    one: its verdict is its evidence's, never typed here. Fields of
+    `evidence` are merged into the default; an enforced site given no
+    evidence gets a measurement inside every tolerance."""
     cert = {"schema": 1, "kind": cn.CERT_KIND, "seeml_tool": "test",
             "plan": {"file": "p", "sha256": cn.sha256_file(plan_path),
                      "plan_hash": "0", "version": 11},
@@ -51,12 +61,31 @@ def granted(plan_path, **over):
             "contract": {"family": cn.FAMILY, "model_lanes": 8,
                          "unit_roundoff": cn.UNIT_ROUNDOFF,
                          "sites": ["attn.fwd"]},
-            "evidence": {"steps": 20},
-            "tolerances": {"site_rel": 1e-5, "loss_rel": 1e-4},
-            "verdict": "granted", "reasons": []}
-    cert.update(over)
-    cert["digest"] = cn.self_digest(cert)
+            "evidence": {"steps": 20,
+                         "free_run": {"loss_max_rel_dev": 1e-6,
+                                      "val_rel_dev": 1e-6,
+                                      "gate_improved_reference": True,
+                                      "gate_improved_relaxed": True}},
+            "tolerances": {"site_rel": 1e-5, "loss_rel": 1e-4}}
+    evidence = dict(cert["evidence"], **over.pop("evidence", {}))
+    cert.update(over, evidence=evidence)
+    evidence.setdefault("sites", {name: measured()
+                                  for name in cert["contract"]["sites"]})
+    return cn.conclude(cert, plan_path)
+
+
+def granted(plan_path, **over):
+    cert = certificate(plan_path, **over)
+    assert cert["verdict"] == "granted", cert["reasons"]
     return cert
+
+
+def edited(cert, **over):
+    """`cert` rewritten by hand after the certifier wrote it, its digest
+    recomputed: what the unkeyed digest cannot tell from the original."""
+    out = dict(cert, **over)
+    out["digest"] = cn.self_digest(out)
+    return out
 
 
 class CertificateTest(unittest.TestCase):
@@ -75,8 +104,11 @@ class CertificateTest(unittest.TestCase):
         cert = granted(self.plan)
         edited = dict(cert, tolerances={"site_rel": 1.0, "loss_rel": 1.0})
         self.assertIn("edited", cn.check_certificate(edited, self.plan)[0])
-        refusal = granted(self.plan, verdict="refused", reasons=["too loose"])
-        self.assertIn("refusal: too loose",
+        refusal = certificate(self.plan, evidence={
+            "sites": {"attn.fwd": measured(1e-3)}})
+        self.assertEqual(refusal["verdict"], "refused")
+        self.assertIn("refusal: attn.fwd: observed relative error 1.000e-03 "
+                      "exceeds 1.0e-05",
                       cn.check_certificate(refusal, self.plan)[0])
         with open(self.plan, "ab") as f:
             f.write(b"\0")  # "recompiled"
@@ -88,6 +120,87 @@ class CertificateTest(unittest.TestCase):
         hollow = {"schema": 1, "kind": cn.CERT_KIND}
         hollow["digest"] = cn.self_digest(hollow)
         self.assertIn("malformed", cn.check_certificate(hollow, self.plan)[0])
+
+    def test_a_granted_verdict_is_held_to_its_evidence(self):
+        # The verdict is re-derived from the recorded measurements by the
+        # rule `certify` grants under: the digest is unkeyed, so a refusal
+        # with "granted" written over it, or a document with no
+        # measurements at all, is otherwise a certificate.
+        refusal = certificate(self.plan, evidence={
+            "sites": {"attn.fwd": measured(1e-3)}})
+        flipped = edited(refusal, verdict="granted", reasons=[])
+        self.assertEqual(cn.check_certificate(flipped, self.plan), [
+            "the certificate says granted and its own evidence does not: "
+            "attn.fwd: observed relative error 1.000e-03 exceeds 1.0e-05"])
+        good = granted(self.plan)
+        free_run = good["evidence"]["free_run"]
+
+        def without(key):
+            return {k: v for k, v in free_run.items() if k != key}
+
+        nan = float("nan")
+        for evidence, says in (
+                ({"sites": {}}, "no reduction site"),
+                ({"sites": {"attn.dp": measured()}},
+                 "attn.fwd: an enforced site that was never measured"),
+                ({"sites": {"attn.fwd": dict(measured(), instances=0)}},
+                 "attn.fwd: an enforced site that was never measured"),
+                ({"sites": {"attn.fwd": measured(nan)}},
+                 "attn.fwd: observed relative error nan exceeds"),
+                ({"sites": {"attn.fwd": {"instances": 3}}},
+                 "attn.fwd: observed relative error nan exceeds"),
+                ({"sites": {"attn.fwd": measured(), "attn.dp": measured()}},
+                 "enforces every measured site"),
+                ({"free_run": dict(free_run, loss_max_rel_dev=2e-4)},
+                 "loss_max_rel_dev 2.000e-04 exceeds 1.0e-04"),
+                ({"free_run": dict(free_run, loss_max_rel_dev=nan)},
+                 "loss_max_rel_dev nan exceeds"),
+                ({"free_run": without("loss_max_rel_dev")},
+                 "loss_max_rel_dev nan exceeds"),
+                ({"free_run": dict(free_run, val_rel_dev=2e-4)},
+                 "val_rel_dev 2.000e-04 exceeds 1.0e-04"),
+                ({"free_run": dict(free_run, gate_improved_relaxed=False)},
+                 "the update gate decides differently"),
+                ({"free_run": without("gate_improved_relaxed")},
+                 "records no update-gate verdict"),
+                ({"free_run": None}, "no evidence for a verdict"),
+                ({"sites": None}, "no evidence for a verdict")):
+            with self.subTest(says=says):
+                cert = edited(good, evidence=dict(good["evidence"],
+                                                  **evidence))
+                problems = cn.check_certificate(cert, self.plan)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("says granted and its own evidence does not",
+                              problems[0])
+                self.assertIn(says, problems[0])
+        # A run with no validation split records no validation deviation.
+        self.assertEqual(cn.check_certificate(edited(good, evidence=dict(
+            good["evidence"], free_run=without("val_rel_dev"))), self.plan),
+            [])
+        # The fields the checker read before it read the evidence, and
+        # nothing else.
+        bare = edited({
+            "schema": 1, "kind": cn.CERT_KIND,
+            "plan": {"sha256": cn.sha256_file(self.plan)},
+            "contract": {"family": cn.FLAGGED_FAMILY,
+                         "sites": [cn.RELAXED_GEMM_SITE]},
+            "evidence": {"steps": 2}, "tolerances": {"site_rel": 1e-5},
+            "verdict": "granted"})
+        problems = cn.check_certificate(bare, self.plan)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("no evidence for a verdict", problems[0])
+        # The packer holds the same rule, and leaves no attestation.
+        path = os.path.join(self._tmp.name, pack_update.CERTIFICATE_FILE)
+        attest = os.path.join(self._tmp.name, cn.ATTESTATION_FILE)
+        for document in (flipped, bare):
+            with open(path, "w") as f:
+                json.dump(document, f)
+            with open(attest, "w") as f:
+                f.write("stale\n")
+            with self.assertRaisesRegex(pack_update.PackError,
+                                        "its own evidence does not"):
+                pack_update.check_certificate(self._tmp.name, self.plan)
+            self.assertFalse(os.path.exists(attest))
 
     def test_observed_runs_are_held_to_the_tolerances(self):
         cert = granted(self.plan)
@@ -251,7 +364,8 @@ class CertificateTest(unittest.TestCase):
         self.assertEqual(cn.check_certificate(loose, self.plan), [])
         self.assertEqual(cn.check_certificate(flagged, self.plan), [])
         odd = granted(self.plan, contract=dict(flagged["contract"],
-                                               family="relaxed-something"))
+                                               family="relaxed-something"),
+                      tolerances=at_default["tolerances"])
         self.assertIn("unknown contract family",
                       cn.check_certificate(odd, self.plan)[0])
 
@@ -333,7 +447,7 @@ class CertificateTest(unittest.TestCase):
                 problems = cn.check_certificate(cert, self.plan)
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn(says, problems[0])
-        bare = granted(self.plan, evidence={})
+        bare = edited(granted(self.plan), evidence={})
         self.assertIn("records no evidence steps",
                       cn.check_certificate(bare, self.plan)[0])
         # The command line holds the floor before any plan is read.
@@ -374,6 +488,10 @@ class CertificateTest(unittest.TestCase):
             with self.subTest(certificate=name):
                 self.assertEqual(cn.strength_problems(cert), [])
                 self.assertEqual(cert["digest"], cn.self_digest(cert))
+                # Each recorded verdict is the one its evidence gives.
+                self.assertEqual(cn.refusal_reasons(cert), cert["reasons"])
+                self.assertEqual(cert["verdict"], "refused"
+                                 if cert["reasons"] else "granted")
                 ceilings = cn.TOLERANCE_CEILINGS[cert["contract"]["family"]]
                 if (cert["tolerances"]["site_rel"] == ceilings["site_rel"]
                         and cert["tolerances"]["loss_rel"]
@@ -430,8 +548,8 @@ class CertificateTest(unittest.TestCase):
 
     def test_a_vacuous_tolerance_certifies_nothing(self):
         for value in (0.0, -1e-5, float("inf"), float("nan")):
-            cert = granted(self.plan, tolerances={"site_rel": value,
-                                                  "loss_rel": 1e-4})
+            cert = edited(granted(self.plan), tolerances={
+                "site_rel": value, "loss_rel": 1e-4})
             problems = cn.check_certificate(cert, self.plan)
             self.assertTrue(any("tolerance site_rel" in p for p in problems),
                             problems)
@@ -446,20 +564,20 @@ class CertificateTest(unittest.TestCase):
         # Review 2026-11-25: `true` passed the positivity check (a bool is
         # an int) and escaped the ceiling; a document with no site_rel was
         # attested and then failed on the packer's lookup.
-        cert = granted(self.plan, tolerances={"site_rel": True,
-                                              "loss_rel": 1e-4})
+        cert = edited(granted(self.plan), tolerances={"site_rel": True,
+                                                      "loss_rel": 1e-4})
         problems = cn.check_certificate(cert, self.plan)
         self.assertTrue(any("tolerance site_rel is not a positive" in p
                             for p in problems), problems)
         for tolerances in ({}, {"loss_rel": 1e-4}):
-            cert = granted(self.plan, tolerances=tolerances)
+            cert = edited(granted(self.plan), tolerances=tolerances)
             problems = cn.check_certificate(cert, self.plan)
             self.assertTrue(any("no site_rel tolerance" in p
                                 for p in problems), problems)
         # A section of the wrong type is a malformed certificate, named,
         # not an AttributeError out of the checker.
         for tolerances in ([1e-5], "1e-5", None):
-            cert = granted(self.plan, tolerances=tolerances)
+            cert = edited(granted(self.plan), tolerances=tolerances)
             problems = cn.check_certificate(cert, self.plan)
             self.assertTrue(any("malformed certificate" in p
                                 for p in problems), problems)
@@ -898,6 +1016,24 @@ class CertifyPlansTest(unittest.TestCase):
         done = build_sh()
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("no numerics_certificate.attest", done.stderr)
+        # That refusal with "granted" written over it and the digest
+        # recomputed is still a refusal — its evidence is: verify and the
+        # packer refuse it, and no attestation is written to build on.
+        with open(cert_path, "rb") as f:
+            refusal = f.read()
+        flipped = edited(json.loads(refusal), verdict="granted", reasons=[])
+        fx.write_report(cert_path, flipped)
+        status, log = run(cn, ["verify", cert_path, "--plan", pkg])
+        self.assertEqual(status, 3, log)
+        self.assertIn("says granted and its own evidence does not: "
+                      "loss_max_rel_dev", log)
+        status, log = run(pack_update, [pkg])
+        self.assertEqual(status, 1, log)
+        self.assertIn("says granted and its own evidence does not", log)
+        self.assertFalse(os.path.exists(attest_path))
+        self.assertEqual(build_sh().returncode, 1)
+        with open(cert_path, "wb") as f:
+            f.write(refusal)
         # The issue's second hole: tolerances of 1e30 over one step were
         # "granted". One step is a bad command line; a tolerance above its
         # ceiling is refused before anything is measured, no certificate
