@@ -29,7 +29,9 @@ namespace seeml::update_rt {
 /// How the eval loss excludes a final batch's wrapped duplicates (G13):
 /// exactly for a lone cross-entropy (a = probs, b = labels, width =
 /// classes) or MSE (a = pred, b = target, width = elements per row), by
-/// real-row weight for a composite loss.
+/// real-row weight for a composite loss. The engine reads a named tail's
+/// operands through its own pointers, so none of them is a source ref: a
+/// loss with an operand in the source model is kWeighted.
 struct EvalTail {
   enum Kind { kWeighted, kXent, kMse, kXentMasked } kind = kWeighted;
   uint64_t a = seeml::update::kNullRef;

@@ -172,6 +172,13 @@ void ScanEvalTail(const std::vector<up::UpdateInstruction>& eval,
                    ins.out[0] / header.batch, up::kNullRef};
     }
   }
+  // The engine reads a tail's operands itself, after the program, where
+  // only the arena and rodata are addressable to it; the eval program may
+  // read the source model too, which the kernels alone resolve. A loss
+  // with an operand there is weighted, from the loss slot its kernel wrote.
+  if (up::IsSourceRef(eval_tail.a) || up::IsSourceRef(eval_tail.b) ||
+      up::IsSourceRef(eval_tail.logits))
+    eval_tail = EvalTail{};
   out.eval_probs_ref = eval_probs_ref;
   out.eval_softmax_rows = eval_softmax_rows;
   out.eval_softmax_cols = eval_softmax_cols;
