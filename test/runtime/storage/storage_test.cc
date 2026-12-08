@@ -29,6 +29,7 @@
 #include "runtime/storage/checkpoint_format.h"
 #include "runtime/storage/durable_io.h"
 #include "source/identity/hash.h"
+#include "source/platform/durable.h"
 #include "runtime/loader/contract.h"
 #include "test/framework/seetest.h"
 #include "test/support/child_process.h"
@@ -525,8 +526,9 @@ TEST(DurableIo, AWriteReportsWhatItCostOnDisk) {
   EXPECT_EQ(stats.bytes, uint64_t{1003});
   EXPECT_EQ(stats.bytes, static_cast<uint64_t>(
                              std::filesystem::file_size(dir.File("x.bin"))));
-  EXPECT_GE(stats.fsyncs, uint64_t{1});
-  EXPECT_LE(stats.fsyncs, uint64_t{2});
+  const bool dir_syncs =
+      seeml::platform::SyncParentDirectory(dir.File("x.bin"));
+  EXPECT_EQ(stats.fsyncs, uint64_t{dir_syncs ? 2u : 1u});
   // A checkpoint's cost is the file it wrote, header and payload.
   const std::vector<uint8_t> segment(256, 3);
   CheckpointRecord record;
@@ -537,7 +539,87 @@ TEST(DurableIo, AWriteReportsWhatItCostOnDisk) {
   EXPECT_EQ(saved.bytes, static_cast<uint64_t>(
                              std::filesystem::file_size(dir.File("c.ckpt"))));
   EXPECT_GT(saved.bytes, uint64_t{segment.size()});
-  EXPECT_GE(saved.fsyncs, uint64_t{1});
+  EXPECT_EQ(saved.fsyncs, stats.fsyncs);
+}
+
+/// Records the durable steps taken in its scope (one at a time, one thread).
+class ScopedDurableTrace {
+ public:
+  ScopedDurableTrace() { seeml::platform::g_durable_trace.store(&trace_); }
+  ~ScopedDurableTrace() { seeml::platform::g_durable_trace.store(nullptr); }
+  ScopedDurableTrace(const ScopedDurableTrace&) = delete;
+  ScopedDurableTrace& operator=(const ScopedDurableTrace&) = delete;
+
+  /// The steps so far, in order, one word each; "+N" for any past capacity.
+  std::string Steps() const {
+    using seeml::platform::DurableTrace;
+    static constexpr const char* kNames[] = {"written", "file-sync", "replace",
+                                             "directory-sync"};
+    std::string out;
+    const size_t kept = std::min(trace_.count, DurableTrace::kCapacity);
+    for (size_t i = 0; i < kept; ++i) {
+      if (i != 0) out += ' ';
+      out += kNames[static_cast<size_t>(trace_.steps[i])];
+    }
+    if (trace_.count > kept) out += " +" + std::to_string(trace_.count - kept);
+    return out;
+  }
+
+ private:
+  seeml::platform::DurableTrace trace_;
+};
+
+/// What a durable replace into `dir` must record: every byte written, then
+/// the file synced, then the rename, then the directory synced — the last
+/// only where this host's filesystem syncs a directory at all.
+std::string DurableSequenceIn(const ScopedTempDir& dir) {
+  const bool dir_syncs =
+      seeml::platform::SyncParentDirectory(dir.File("probe"));
+  return std::string("written file-sync replace") +
+         (dir_syncs ? " directory-sync" : "");
+}
+
+TEST(DurableIo, AWriteSyncsTheFileBeforeTheRenameAndTheDirectoryAfter) {
+  // A rename that reaches the disk before the file's bytes is, after a
+  // power cut, a truncated file under the destination's name: each step
+  // happens once, and in this order.
+  ScopedTempDir dir;
+  const std::string expected = DurableSequenceIn(dir);
+  const std::vector<uint8_t> bytes(1000, 7);
+  {
+    ScopedDurableTrace trace;
+    ASSERT_OK(WriteFileDurable(dir.File("x.bin"), bytes.data(), bytes.size()));
+    EXPECT_EQ(trace.Steps(), expected);
+  }
+  {
+    // Replacing an existing file is the same sequence.
+    ScopedDurableTrace trace;
+    ASSERT_OK(WriteFileDurable(dir.File("x.bin"), bytes.data(), bytes.size()));
+    EXPECT_EQ(trace.Steps(), expected);
+  }
+  {
+    // A checkpoint save is one durable write of its header and payload.
+    ScopedDurableTrace trace;
+    CheckpointRecord record;
+    record.step = 5;
+    ASSERT_OK(SaveCheckpointRecord(dir.File("c.ckpt"), 77, record, bytes.data(),
+                                   bytes.size()));
+    EXPECT_EQ(trace.Steps(), expected);
+  }
+}
+
+TEST(DurableIo, AnEditCommitSyncsTheFileBeforeTheRenameAndTheDirectoryAfter) {
+  ScopedTempDir dir;
+  const std::string expected = DurableSequenceIn(dir);
+  const std::string src = dir.File("src.bin");
+  const std::vector<uint8_t> bytes(1000, 7);
+  ASSERT_OK(WriteFileDurable(src, bytes.data(), bytes.size()));
+  ASSERT_OK_AND_ASSIGN(auto edit, DurableFileEdit::Begin(src, dir.File("dst")));
+  const uint8_t patch = 0xEE;
+  ASSERT_OK(edit.WriteAt(0, &patch, 1));
+  ScopedDurableTrace trace;
+  ASSERT_OK(edit.Commit());
+  EXPECT_EQ(trace.Steps(), expected);
 }
 
 TEST(DurableIo, AFailedWriteLeavesNoSidecarAndTheOldFile) {
@@ -550,8 +632,13 @@ TEST(DurableIo, AFailedWriteLeavesNoSidecarAndTheOldFile) {
   ASSERT_OK(WriteFileDurable(path, old.data(), old.size()));
   const std::vector<uint8_t> next(4096, 0xAB);
   FailNextDurableWriteForTesting(ENOSPC);
-  EXPECT_ERROR_CONTAINS(WriteFileDurable(path, next.data(), next.size()),
-                        "short write");
+  {
+    // Nothing is synced and nothing renamed once a write has failed.
+    ScopedDurableTrace trace;
+    EXPECT_ERROR_CONTAINS(WriteFileDurable(path, next.data(), next.size()),
+                          "short write");
+    EXPECT_EQ(trace.Steps(), std::string());
+  }
   ASSERT_OK_AND_ASSIGN(auto bytes, ReadFileBytes(path));
   EXPECT_TRUE(bytes == old);
   size_t entries = 0;

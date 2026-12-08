@@ -153,6 +153,7 @@ std::expected<void, std::string> WriteFileDurable(
     }
     cost.bytes += written;
   }
+  platform::NoteDurableStep(platform::DurableStep::kWritten);
   if (!platform::SyncFile(f))
     return fail(true, "fsync of '" + tmp + "' failed");
   ++cost.fsyncs;
@@ -371,7 +372,8 @@ std::expected<void, std::string> DurableFileEdit::Commit() {
   if (!f_)
     return diag::persisting::Error(diag::persisting::kDurableIo,
                                    "commit of a closed edit");
-  if (std::fflush(f_) != 0)
+  if (!platform::NoteDurableStep(platform::DurableStep::kWritten,
+                                 std::fflush(f_) == 0))
     return diag::persisting::Error(diag::persisting::kDurableIo,
                                    "cannot flush '" + tmp_ + "'");
   // Same durability discipline as WriteFileDurable on both platforms: data

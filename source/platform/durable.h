@@ -2,6 +2,7 @@
 #define SEEML_SOURCE_PLATFORM_DURABLE_H_
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +37,42 @@ namespace seeml::platform {
 /// An open file: a POSIX descriptor, or a Win32 HANDLE as an integer.
 using FileHandle = intptr_t;
 inline constexpr FileHandle kNoFile = -1;
+
+/// The steps of a durable replace, in the order the storage discipline
+/// takes them: every byte handed to the file, the file synced, the file
+/// renamed over its destination, the destination's directory synced.
+enum class DurableStep : uint8_t {
+  kWritten,
+  kFileSync,
+  kReplace,
+  kDirectorySync,
+};
+
+/// A test's record of the durable steps that succeeded while it was armed.
+/// `count` runs past the capacity, so a step taken too often still shows.
+struct DurableTrace {
+  static constexpr size_t kCapacity = 16;
+  DurableStep steps[kCapacity] = {};
+  size_t count = 0;
+};
+
+/// The armed trace: null outside a test, and then a step costs one relaxed
+/// load and an untaken branch. A test arms it around writes it issues from
+/// one thread; the record itself is not synchronized.
+inline std::atomic<DurableTrace*> g_durable_trace{nullptr};
+
+/// Records `step` in the armed trace when `ok`; returns `ok`. The syncs and
+/// the replace below record themselves, so a caller that skips one cannot
+/// still show it.
+inline bool NoteDurableStep(DurableStep step, bool ok = true) {
+  DurableTrace* trace = g_durable_trace.load(std::memory_order_relaxed);
+  if (trace != nullptr && ok) {
+    if (trace->count < DurableTrace::kCapacity)
+      trace->steps[trace->count] = step;
+    ++trace->count;
+  }
+  return ok;
+}
 
 /// This process's id (the sidecar names carry it).
 inline uint64_t ProcessId() {
@@ -127,10 +164,11 @@ inline int64_t WriteSome(FileHandle f, const uint8_t* data, size_t n,
 /// on every other POSIX host, FlushFileBuffers on Win32.
 [[nodiscard]] inline bool SyncFile(FileHandle f) {
 #ifndef _WIN32
-  return SyncDescriptor(static_cast<int>(f));
+  const bool synced = SyncDescriptor(static_cast<int>(f));
 #else
-  return ::FlushFileBuffers(reinterpret_cast<HANDLE>(f)) != 0;
+  const bool synced = ::FlushFileBuffers(reinterpret_cast<HANDLE>(f)) != 0;
 #endif
+  return NoteDurableStep(DurableStep::kFileSync, synced);
 }
 
 [[nodiscard]] inline bool CloseFile(FileHandle f) {
@@ -156,11 +194,13 @@ inline void RemoveFile(const std::string& path) {
 [[nodiscard]] inline bool AtomicReplace(const std::string& from,
                                         const std::string& to) {
 #ifndef _WIN32
-  return std::rename(from.c_str(), to.c_str()) == 0;
+  const bool replaced = std::rename(from.c_str(), to.c_str()) == 0;
 #else
-  return ::MoveFileExA(from.c_str(), to.c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+  const bool replaced =
+      ::MoveFileExA(from.c_str(), to.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #endif
+  return NoteDurableStep(DurableStep::kReplace, replaced);
 }
 
 /// Creates (or truncates) `path` as a stdio stream for writing; nullptr on
@@ -203,11 +243,12 @@ inline void RemoveFile(const std::string& path) {
 /// SyncFile for a stdio stream (already fflush'ed by the caller).
 [[nodiscard]] inline bool SyncStream(std::FILE* f) {
 #ifndef _WIN32
-  return SyncDescriptor(::fileno(f));
+  const bool synced = SyncDescriptor(::fileno(f));
 #else
-  return ::FlushFileBuffers(
-             reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f)))) != 0;
+  const bool synced = ::FlushFileBuffers(reinterpret_cast<HANDLE>(
+                          _get_osfhandle(_fileno(f)))) != 0;
 #endif
+  return NoteDurableStep(DurableStep::kFileSync, synced);
 }
 
 /// A 64-bit absolute seek. CRT fseek takes a 32-bit long on Windows: a
@@ -272,7 +313,7 @@ inline std::string ParentDirectory(const std::string& path) {
   if (dfd < 0) return false;
   const bool synced = SyncDescriptor(dfd);
   ::close(dfd);
-  return synced;
+  return NoteDurableStep(DurableStep::kDirectorySync, synced);
 #else
   (void)path;
   return false;
