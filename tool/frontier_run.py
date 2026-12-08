@@ -20,7 +20,8 @@ Subcommands (each writes one JSON report in seeml-bench's units):
                                              records, bf16 or true f32
   seeml    --package PKG --model SMF --data SDS --backend cpu|metal
                                              the emitted model_update, timed by
-                                             steps-regression, then a quality run
+                                             its own step clock over lo / hi runs
+                                             and a quality run
   matrix   PLAN.json --out REPORT.json       the rows above, strictly serial, then
                                              the parity checks
   check    REPORT.json                       the parity checks on a report (exit 3
@@ -56,8 +57,16 @@ was written down (the 2026-09-22 Frontier Harness report, §6):
      the harness scores the validation set itself, over every record.
   6. Timing: torch's median step after a stated warm-up (the compile is
      reported, not hidden); MLX's `It/sec` from its own trainer; SeeAI's
-     steps-regression slope (hi - lo and hi - quality) on the package binary;
-     `torch.set_num_threads` pinned to SEEML_THREADS's value.
+     median of the package binary's own step clocks (the
+     `runtime.measured_step_ms` of every lo, hi and quality run). The
+     steps-regression slope (hi - lo and hi - quality, whole-process wall
+     times) is recorded beside it as a cross-check, with a NOTE when the two
+     differ by more than 10 %: at few repeats the slope carries the runs'
+     lifecycle variance (load, evaluation, commit), which is not steps. It
+     is the step only for a runner that reports no clock. Threads: an
+     explicit --threads, else $SEEML_THREADS, else every core — one rule
+     for the torch row (`torch.set_num_threads`) and the SeeAI row (the
+     runner's SEEML_THREADS), and the resolved count is on the row.
 
 Tier 2 (torch / mlx / transformers / tokenizers) for the framework rows;
 the seeml and check subcommands are standard library. Nothing here is
@@ -428,6 +437,22 @@ def host_info():
     return out
 
 
+def resolve_threads(asked):
+    """A row's thread count (rule 6): an explicit --threads, else
+    $SEEML_THREADS, else every core — the runner's own default, so the rows
+    of one environment run at one width."""
+    if asked is not None:
+        return asked
+    env = os.environ.get("SEEML_THREADS")
+    if not env:
+        return os.cpu_count() or 1
+    try:
+        return int(env)
+    except ValueError:
+        raise SystemExit(f"frontier_run: SEEML_THREADS={env!r} is not a "
+                         "thread count")
+
+
 def row(system, backend, precision, **fields):
     r = {"schema": REPORT_SCHEMA, "system": system, "backend": backend,
          "precision": precision, "host": host_info()}
@@ -576,7 +601,7 @@ def cmd_torch(args):
             y = self.base(x)
             return y + (self.scale * ((x.to(self.A.dtype) @ self.A) @ self.B)).to(y.dtype)
 
-    threads = int(os.environ.get("SEEML_THREADS", args.threads))
+    threads = resolve_threads(args.threads)
     torch.set_num_threads(threads)
     torch.manual_seed(args.seed)
     dtype = {"f32": torch.float32, "bf16": torch.bfloat16,
@@ -715,7 +740,8 @@ def cmd_torch(args):
         "torch.compile" if args.compile else "torch eager", args.device,
         {"f32": "f32", "f64": "f64", "bf16": "bf16 base, f32 adapters"}[args.dtype],
         model_dir=args.model_dir, torch=torch.__version__, compile=bool(args.compile),
-        threads=threads, records_digest=records_digest(records),
+        threads=threads, skip_eval=bool(args.skip_eval),
+        records_digest=records_digest(records),
         records={"total": len(records), "train": len(train_rec), "val": len(val_rec)},
         config=dict(rank=args.rank, alpha=args.alpha, scale=scale,
                     lr=args.lr, weight_decay=args.weight_decay, optimizer="adamw",
@@ -864,6 +890,7 @@ def cmd_mlx(args):
         "MLX-LM LoRA", "gpu", precision, model_dir=args.model_dir,
         mlx=mx.__version__, mlx_lm=__import__("mlx_lm").__version__,
         mlx_enable_tf32=os.environ.get("MLX_ENABLE_TF32"),
+        threads=None,  # MLX takes no thread count
         records_digest=records_digest(records),
         records={"total": len(records), "train": len(train_rec), "val": len(val_rec)},
         config=dict(rank=args.rank, alpha=args.alpha, scale=scale, lr=args.lr,
@@ -921,12 +948,29 @@ def plan_compiled_its_split(package):
     return bool(h["data_flags"] & formats.DATA_FLAG_SPLIT)
 
 
+def runner_step_ms(runs):
+    """The runs' own step clocks, in run order: the `measured_step_ms` of
+    each run's runtime screen (its step seconds over its steps — no load,
+    evaluation or commit). A run whose report carries none is left out."""
+    clocks = [(r["report"].get("runtime") or {}).get("measured_step_ms")
+              for r in runs]
+    return [float(c) for c in clocks
+            if isinstance(c, (int, float)) and math.isfinite(c) and c > 0]
+
+
+def clocks_disagree(slope_ms, clock_ms, tolerance=0.10):
+    """Whether the steps-regression slope is more than `tolerance` away
+    from the runner's step clock."""
+    return abs(slope_ms - clock_ms) > tolerance * clock_ms
+
+
 def cmd_seeml(args):
     binary = os.path.join(args.package, "model_update")
     if not os.access(binary, os.X_OK):
         raise SystemExit(f"frontier_run: no model_update in {args.package} (pack_update.py --build first)")
     out_dir = os.path.dirname(os.path.abspath(args.report)) or "."
-    env = {"SEEML_THREADS": str(args.threads)}
+    threads = resolve_threads(args.threads)
+    env = {"SEEML_THREADS": str(threads)}
     # A plan that compiled its split decides the held-out set itself.
     val_args = [] if plan_compiled_its_split(args.package) else ["--val-frac", str(args.val_frac)]
 
@@ -963,17 +1007,30 @@ def cmd_seeml(args):
     quality = run(args.quality_steps, "quality") if args.quality_steps else None
     if quality and quality["steps"] > args.hi:
         hi_wall = statistics.median(r["wall_s"] for r in runs if r["steps"] == args.hi)
-        step_s = (quality["wall_s"] - hi_wall) / (quality["steps"] - args.hi)
+        slope_s = (quality["wall_s"] - hi_wall) / (quality["steps"] - args.hi)
     else:
-        step_s = statistics.median(slopes)
-    # A short lo run on a cold file cache (the source model is hashed on
-    # load) can outrun the hi run: a non-positive slope is not a number.
-    suspect = step_s <= 0 or min(slopes) <= 0
-    if suspect:
-        print("frontier_run: WARNING the steps-regression slope is not positive "
-              f"({[round(s * 1000, 1) for s in slopes]} ms): raise --lo / --hi or "
-              "add --quality-steps; the row is marked suspect")
-        step_s = abs(step_s) or 1e-9
+        slope_s = statistics.median(slopes)
+    clocks = runner_step_ms(runs + ([quality] if quality else []))
+    if clocks:
+        # Rule 6: the runner's clock is the step; the slope cross-checks it.
+        step_s, suspect = statistics.median(clocks) / 1000, False
+        if clocks_disagree(slope_s * 1000, step_s * 1000):
+            print(f"frontier_run: NOTE the steps-regression slope "
+                  f"({slope_s * 1000:.1f} ms) and the runner's step clock "
+                  f"({step_s * 1000:.1f} ms) differ by more than 10 %: the "
+                  "slope subtracts whole-process wall times, whose load, "
+                  "evaluation and commit vary between runs (raise --repeats "
+                  "to tighten it); step_ms is the clock's")
+    else:
+        # A short lo run on a cold file cache (the source model is hashed
+        # on load) can outrun the hi run: a non-positive slope is not a
+        # number.
+        step_s, suspect = slope_s, slope_s <= 0 or min(slopes) <= 0
+        if suspect:
+            print("frontier_run: WARNING the steps-regression slope is not positive "
+                  f"({[round(s * 1000, 1) for s in slopes]} ms): raise --lo / --hi or "
+                  "add --quality-steps; the row is marked suspect")
+            step_s = abs(step_s) or 1e-9
     compile_report = json.load(open(os.path.join(args.package, "report.json")))
     tokens = compile_report["effective_batch"]
     r0 = quality["report"] if quality else {}
@@ -997,7 +1054,7 @@ def cmd_seeml(args):
         # v20: relaxed_executions below counts these as well.
         relaxed_attention=compile_report.get("relaxed_attention", 0),
         host_key=compile_report.get("kernel_policy", {}).get("host_key"),
-        device=(quality or runs[0])["device"], threads=args.threads,
+        device=(quality or runs[0])["device"], threads=threads,
         config=dict(steps=args.quality_steps, tokens_per_step=tokens,
                     lo=args.lo, hi=args.hi, repeats=args.repeats,
                     # rule 2: the scale the compiler grafted (one per plan).
@@ -1007,7 +1064,10 @@ def cmd_seeml(args):
         adapters=len(compile_report["adapters"]),
         adapter_params=sum(a["rank"] * (a["k"] + a["m"]) for a in compile_report["adapters"]),
         arena_bytes=compile_report["arena_bytes"], plan_bytes=compile_report["plan_bytes"],
-        step_ms=step_s * 1000, step_ms_lohi=statistics.median(slopes) * 1000,
+        step_ms=step_s * 1000,
+        step_ms_source="runner clock" if clocks else "steps-regression",
+        step_ms_clock=clocks, step_ms_slope=slope_s * 1000,
+        step_ms_lohi=statistics.median(slopes) * 1000,
         step_ms_min=min(slopes) * 1000, step_ms_max=max(slopes) * 1000,
         tokens_per_s=tokens / step_s, it_per_s=1 / step_s, tokens_per_step=tokens,
         intercept_s=statistics.median(r["wall_s"] for r in runs if r["steps"] == args.lo)
@@ -1038,12 +1098,24 @@ def cmd_seeml(args):
 
 # --- the parity checks ---------------------------------------------------------
 
+def row_name(r):
+    return f"{r['system']} / {r['backend']} / {r['precision']}"
+
+
+def loss_rule_exclusions(rows):
+    """One line per row the step-0 loss rule (5) does not hold: a row run
+    with --skip-eval scored nothing, by request — a throughput row."""
+    return [f"{row_name(r)}: run with --skip-eval, a throughput row — "
+            "excluded from the step-0 loss rule" for r in rows
+            if r.get("skip_eval")]
+
+
 def parity_problems(rows, geom=None, rank=None, val0_tol=0.02):
     """Every reason the rows are not one comparison (empty = they are)."""
     problems = []
     for r in rows:
         if r.get("suspect") or not r.get("val_loss") or not r.get("tokens_per_s"):
-            problems.append(f"{r['system']} / {r['backend']} / {r['precision']}: "
+            problems.append(f"{row_name(r)}: "
                             "not a measurement (a failed or suspect run)")
     digests = {r.get("records_digest") for r in rows if r.get("records_digest")}
     if len(digests) > 1:
@@ -1066,12 +1138,23 @@ def parity_problems(rows, geom=None, rank=None, val0_tol=0.02):
             if got is not None and got != want:
                 problems.append(f"{r['system']} / {r['backend']} / {r['precision']}: "
                                 f"{got} adapter parameters, expected {want} at rank {rank}")
-    ref = [r for r in rows if r.get("val_loss") and "int8" not in r["precision"]]
+    # Rule 5. Every row that evaluated owes a number: a NaN compares false
+    # with everything, so it is refused by name, never taken as agreement
+    # (or as the base the other rows agree with). A --skip-eval row scored
+    # nothing and is left out (loss_rule_exclusions says which).
+    scored = [r for r in rows if r.get("val_loss") and not r.get("skip_eval")]
+    for r in scored:
+        if not math.isfinite(r["val_loss"][0]):
+            problems.append(f"{row_name(r)}: step-0 validation loss is "
+                            f"{r['val_loss'][0]!r}, not a number the loss "
+                            "rule can compare")
+    ref = [r for r in scored if "int8" not in r["precision"]
+           and math.isfinite(r["val_loss"][0])]
     if len(ref) > 1:
         base = ref[0]["val_loss"][0]
         for r in ref[1:]:
             if abs(r["val_loss"][0] - base) > val0_tol:
-                problems.append(f"{r['system']} / {r['backend']} / {r['precision']}: "
+                problems.append(f"{row_name(r)}: "
                                 f"step-0 validation loss {r['val_loss'][0]:.4f} vs "
                                 f"{ref[0]['system']}'s {base:.4f} (tolerance {val0_tol})")
     return problems
@@ -1082,6 +1165,8 @@ def cmd_check(args):
     rows = report["rows"] if isinstance(report, dict) and "rows" in report else [report]
     geom = hf_geometry(args.model_dir) if args.model_dir else None
     problems = parity_problems(rows, geom, args.rank, args.val0_tolerance)
+    for note in loss_rule_exclusions(rows):
+        print(f"frontier_run: NOTE {note}")
     for p in problems:
         print(f"frontier_run: REFUSED {p}")
     if not problems:
@@ -1107,8 +1192,12 @@ def cmd_matrix(args):
         rows.append(json.load(open(rep)))
     geom = hf_geometry(plan["model_dir"]) if plan.get("model_dir") else None
     problems = parity_problems(rows, geom, plan.get("rank"), plan.get("val0_tolerance", 0.02))
+    notes = loss_rule_exclusions(rows)
     write_report(args.out, {"schema": REPORT_SCHEMA, "plan": args.plan, "rows": rows,
-                            "parity_problems": problems, "host": host_info()})
+                            "parity_problems": problems, "parity_notes": notes,
+                            "host": host_info()})
+    for note in notes:
+        print(f"frontier_run: NOTE {note}")
     for p in problems:
         print(f"frontier_run: REFUSED {p}")
     print(f"frontier_run: wrote {args.out} ({len(rows)} rows)")
@@ -1155,7 +1244,8 @@ def build_parser():
                    help="f64 (cpu only) is the reference arithmetic for "
                         "scoring a state, not a benchmark row")
     t.add_argument("--warmup", type=int, default=5)
-    t.add_argument("--threads", type=int, default=os.cpu_count() or 1)
+    t.add_argument("--threads", type=int, default=None,
+                   help="default: $SEEML_THREADS, else every core")
     t.add_argument("--lora-seed", type=int, default=42)
     t.add_argument("--expand-kv-heads", action="store_true",
                    help="repeat grouped key/value heads to full multi-head "
@@ -1204,7 +1294,8 @@ def build_parser():
     s.add_argument("--hi", type=int, default=160)
     s.add_argument("--repeats", type=int, default=2)
     s.add_argument("--quality-steps", type=int, default=300)
-    s.add_argument("--threads", type=int, default=os.cpu_count() or 1)
+    s.add_argument("--threads", type=int, default=None,
+                   help="default: $SEEML_THREADS, else every core")
     s.add_argument("--seed", type=int, default=7)
     s.add_argument("--val-frac", type=float, default=0.1)
     s.add_argument("--report", required=True)

@@ -123,7 +123,11 @@ elsewhere; F6 #134), and `matrix` runs a plan of rows strictly serially and then
 applies the parity checks — the same records by hash, the same tokens per
 step, the adapter parameter count every row must show (a wrong rank is
 refused by name), and the step-0 validation loss the f32 / bf16 rows must
-share. Its module docstring is the list of parity rules, each one a
+share (a NaN there is a refusal naming the row; a `--skip-eval` row is a
+throughput row, excluded with a NOTE). A SeeAI row's `step_ms` is the
+median of the runner's own step clocks, with the steps-regression slope
+beside it as `step_ms_slope`; the torch and SeeAI rows take `--threads`,
+else `$SEEML_THREADS`, else every core. Its module docstring is the list of parity rules, each one a
 comparison that was silently wrong until 2026-09-22 (the tied head SeeAI
 adapts, mlx's uncorrected AdamW, an F32-stored checkpoint loaded as
 "bf16", MLX's TF32-class default matmul, `evaluate`'s dropped tail).
