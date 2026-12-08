@@ -72,6 +72,15 @@ def tiny_tokenizer_json(**overrides):
     return tok
 
 
+# What `tokenizers` stores for enable_truncation(4) and
+# enable_padding(length=4096).
+TRUNCATION = {"direction": "Right", "max_length": 4,
+              "strategy": "LongestFirst", "stride": 0}
+PADDING = {"strategy": {"Fixed": 4096}, "direction": "Right",
+           "pad_to_multiple_of": None, "pad_id": 0, "pad_type_id": 0,
+           "pad_token": "<|eot|>"}
+
+
 class SectionBuilderTest(unittest.TestCase):
     def write(self, tok, config=None):
         d = tempfile.mkdtemp()
@@ -135,6 +144,8 @@ class SectionBuilderTest(unittest.TestCase):
              "byte_fallback"),
             (dict(model=dict(tiny_tokenizer_json()["model"], unk_token="<unk>")),
              "unk_token"),
+            (dict(truncation=TRUNCATION), "truncation"),
+            (dict(padding=PADDING), "padding"),
         ]
         for overrides, message in cases:
             with self.subTest(message=message):
@@ -151,6 +162,37 @@ class SectionBuilderTest(unittest.TestCase):
         a = content_hash.content_hash64(b"abc")
         self.assertNotEqual(a, content_hash.content_hash64(b"abd"))
         self.assertNotEqual(a, content_hash.content_hash64(b"abc\x00"))
+
+
+@unittest.skipUnless(have_tokenizers(), "needs tokenizers (tier 2)")
+class TextCorpusTest(unittest.TestCase):
+    """--text-corpus without the section (--no-tokenizer): the section
+    builder's refusals do not run, and the corpus is still the whole text."""
+
+    def records(self, **overrides):
+        import export_model as em
+        import frontier_exec as fx
+        import numpy as np
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        # The reference reads a decoder only with every field present.
+        decoder = {"type": "ByteLevel", "add_prefix_space": False,
+                   "trim_offsets": True, "use_regex": True}
+        with open(os.path.join(d, "tokenizer.json"), "w") as f:
+            json.dump(tiny_tokenizer_json(decoder=decoder, **overrides), f)
+        text, out = os.path.join(d, "corpus.txt"), os.path.join(d, "c.sds")
+        with open(text, "w") as f:
+            f.write("the cat sat on the mat " * 8)
+        em.export_text_corpus(d, text, out, seq_len=3, vocab=259)
+        return fx.Corpus(np, out).tokens
+
+    def test_stored_truncation_and_padding_do_not_reach_the_corpus(self):
+        whole = self.records()
+        self.assertGreater(len(whole), 16)
+        for name, value in (("truncation", TRUNCATION), ("padding", PADDING)):
+            with self.subTest(construct=name):
+                self.assertEqual(self.records(**{name: value}).tolist(),
+                                 whole.tolist())
 
 
 @unittest.skipUnless(have_tokenizers(), "needs tokenizers (tier 2)")

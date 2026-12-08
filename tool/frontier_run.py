@@ -97,8 +97,10 @@ def load_records(model_dir, text_path, seq_len):
     """np.int64 [n, seq_len + 1] — export_model.py --text-corpus's records."""
     import numpy as np
     from tokenizers import Tokenizer
-    ids = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json")).encode(
-        open(text_path, encoding="utf-8").read()).ids
+    reference = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json"))
+    reference.no_truncation()  # the whole text, as the exporter encodes it
+    reference.no_padding()
+    ids = reference.encode(open(text_path, encoding="utf-8").read()).ids
     rec = seq_len + 1
     n = len(ids) // rec
     return np.asarray(ids[: n * rec], dtype=np.int64).reshape(n, rec)

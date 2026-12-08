@@ -116,6 +116,13 @@ def build_section(model_dir: str) -> bytes:
     if tok.get("normalizer") is not None:
         raise UnsupportedTokenizer(
             f"normalizer {tok['normalizer'].get('type')!r} is not implemented")
+    # Neither is part of the section: ids the reference encodes under one
+    # are not the ids the core produces for the same text.
+    for key in ("truncation", "padding"):
+        if tok.get(key) is not None:
+            raise UnsupportedTokenizer(
+                f"{key} is not implemented (the core encodes the whole "
+                f"text; set \"{key}\": null in tokenizer.json)")
     pre = _pre_tokenizer_kind(tok.get("pre_tokenizer"))
     post = tok.get("post_processor")
     if post is not None and post.get("type") != "ByteLevel":
