@@ -54,10 +54,11 @@ re-derives the verdict from the recorded evidence, by the rule `certify`
 granted under (a document that says granted over measurements that refuse,
 or over none, does not verify), and,
 given the measured deviations of a real relaxed run (--observed, a
-frontier_exec.py diff report of the same plan bytes), that they are
-inside the certified tolerances. tool/pack_update.py refuses to package
-a plan beside a certificate that does not verify against it, and the
-emitted build.sh of a relaxed plan refuses to build without one.
+frontier_exec.py diff report of the same plan bytes), that every
+certified site was measured and is inside the certified tolerances.
+tool/pack_update.py refuses to package a plan beside a certificate that
+does not verify against it, and the emitted build.sh of a relaxed plan
+refuses to build without one.
 
 A certificate has a strength floor (F2 #206), held by `certify`, `verify`
 and tool/pack_update.py alike: no tolerance looser than its ceiling
@@ -194,7 +195,7 @@ BF16_UNIT_ROUNDOFF = 2.0 ** -9  # bfloat16, round to nearest
 # The opcodes whose C++ kernels reduce in float64 today — the only places a
 # relaxed family would change arithmetic (runtime/executor: attention.cc,
 # normalization.cc, loss.cc, optimizer.cc, elementwise.cc). The GEMMs are
-# float32 accumulations already and are not sites.
+# float32 accumulations already and are not sites (NOT_SITES).
 SITES = {
     10: "reduce.rows", 11: "softmax_xent.fwd", 13: "mse.fwd",
     # The masked cross-entropy (S3 #149) folds its target rows in float64
@@ -202,7 +203,13 @@ SITES = {
     51: "softmax_xent_masked.fwd",
     15: "kl_distill.fwd", 26: "layer_norm.fwd", 27: "layer_norm.bwd",
     28: "clip.norm", 31: "rms_norm.fwd", 32: "rms_norm.bwd",
+    # The global clip (v24) reduces each gradient's squared norm into the
+    # step's one slot, in float64 as clip.norm reduces its own.
+    53: "sqnorm.accum",
     35: "attn.fwd", 36: "attn.dp", 38: "softmax_rows.bwd",
+    # The masked cached forward (v25) is attn.fwd's kernel over fewer keys,
+    # and its own site as the masked tiled forward is.
+    56: "attn.fwd.seg",
     # The tiled family (v15) recomputes the same double reductions.
     47: "attn.fwd.tiled", 48: "attn.dq.tiled", 49: "attn.dk.tiled",
     50: "attn.dv.tiled",
@@ -216,6 +223,23 @@ SITES = {
 FUSED_CLIP_SITES = {17: "sgd.step", 18: "adamw.step", 58: "adamw8.step"}
 SITES.update(FUSED_CLIP_SITES)
 assert all(fx.OPCODES[k] == v for k, v in SITES.items())
+# Every other opcode, by name: no kernel of these reduces in float64. An
+# opcode is in exactly one of the two tables — test/tool/
+# certify_numerics_test.py walks the plan ABI's opcode list — so a new one
+# is classified, not overlooked.
+NOT_SITES = frozenset({
+    0,                            # nop
+    1, 2, 3, 4, 29, 30, 43, 44,   # the GEMMs: float32 accumulations
+    5, 6, 9, 19, 20, 21, 42, 46,  # elementwise maps, fill, copy, accumulate
+    7, 8, 22, 23, 24, 25,         # activations
+    12, 14, 16, 52,               # loss backwards: scale the forward's rows
+    33, 34, 45,                   # rotary embeddings and their table
+    37, 39, 40,                   # cached attention dV / dQ / dK: float32
+                                  # products, as the GEMMs are
+    41,                           # embedding gather
+    54,                           # clip.global: scales by sqnorm.accum's sum
+    55,                           # segment.starts: integers
+})
 
 
 def is_site(ins):
@@ -253,6 +277,12 @@ def flagged_sites(plan):
     flagged contract's enforced sites."""
     return sorted({site_name(i) for name in ("train", "step")
                    for i in plan.sections[name] if is_flagged(i)})
+
+
+def worse(a, b):
+    """The worse of two errors, a NaN worse than any number (`max` drops
+    one: max(0.0, nan) is 0.0)."""
+    return a if math.isnan(a) or b <= a else b
 
 
 def gamma(n):
@@ -556,13 +586,20 @@ class LockstepExecutor(fx.Executor):
             by_opcode = stat["by_opcode"]
             by_opcode.setdefault(opcode, 0.0)
             for (_, got), (_, want) in zip(dry.writes, exact):
-                scale = float(np.abs(want).max()) if want.size else 0.0
-                if scale == 0.0:
+                if not want.size:
                     continue
+                # NumPy's max keeps a NaN, so a non-finite result on either
+                # arm reaches the certificate as a non-finite error.
+                scale = float(np.abs(want).max())
                 worst = float(np.abs(got.astype(np.float64) -
-                                     want.astype(np.float64)).max()) / scale
-                stat["observed_rel"] = max(stat["observed_rel"], worst)
-                by_opcode[opcode] = max(by_opcode[opcode], worst)
+                                     want.astype(np.float64)).max())
+                if scale == 0.0:
+                    if math.isfinite(worst):
+                        continue  # an all-zero output has no scale
+                else:
+                    worst /= scale
+                stat["observed_rel"] = worse(stat["observed_rel"], worst)
+                by_opcode[opcode] = worse(by_opcode[opcode], worst)
 
 
 sha256_file = fx.sha256_file
@@ -677,11 +714,16 @@ def cmd_certify(args):
 
     sites = arms["reference"].sites
     # The flagged contract enforces the sites a kFlagRelaxed instruction was
-    # measured at; one that never ran is left out, and `uncovered_sites`
-    # then refuses the plan that carries it.
+    # measured at; one that never ran is left out, so `uncovered_sites`
+    # refuses the document for this plan whatever its verdict says.
+    flagged = flagged_sites(plan) if family == FLAGGED_FAMILY else []
     measured = arms["reference"].flagged_measured
     enforced = (sorted(sites) if family == FAMILY
-                else [s for s in flagged_sites(plan) if s in measured])
+                else [s for s in flagged if s in measured])
+    never_ran = (["a relaxed instruction never ran in the free run, so its "
+                  "site was not measured: raise --steps"]
+                 if sites and any(s not in measured for s in flagged)
+                 else [])
 
     cert = {
         "schema": CERT_SCHEMA, "kind": CERT_KIND,
@@ -713,7 +755,7 @@ def cmd_certify(args):
                        "relaxed_gemm_rel": gemm_tol,
                        "loss_rel": loss_tol},
     }
-    reasons = conclude(cert, plan_path)["reasons"]
+    reasons = conclude(cert, plan_path, never_ran)["reasons"]
 
     print(f"certify_numerics: contract {family} over "
           f"{len(enforced)} enforced site(s)")
@@ -779,10 +821,6 @@ def refusal_reasons(cert):
     if not sites:
         reasons.append("the plan has no reduction site to relax")
     enforced = contract["sites"]
-    if contract["family"] == FAMILY and sorted(enforced) != sorted(sites):
-        reasons.append(f"the {FAMILY} contract enforces every measured "
-                       "site, and the certificate's enforced sites are not "
-                       "its measured ones")
     for name in enforced:
         stat = sites.get(name)
         if not (isinstance(stat, dict) and
@@ -834,12 +872,15 @@ def uncovered_sites(cert, plan_path):
             if name not in cert["contract"]["sites"]]
 
 
-def conclude(cert, plan_path):
+def conclude(cert, plan_path, why_uncovered=()):
     """Gives a certificate document its verdict, reasons and digest: granted
     exactly when its evidence supports a grant (`refusal_reasons`) and it
-    covers every relaxed site of its plan (`uncovered_sites`). Returns
-    `cert`."""
-    cert["reasons"] = refusal_reasons(cert) + uncovered_sites(cert, plan_path)
+    covers every relaxed site of its plan (`uncovered_sites`).
+    `why_uncovered` is what the measuring run says first about a site it
+    left uncovered. Returns `cert`."""
+    uncovered = uncovered_sites(cert, plan_path)
+    cert["reasons"] = (refusal_reasons(cert) +
+                       (list(why_uncovered) if uncovered else []) + uncovered)
     cert["verdict"] = "refused" if cert["reasons"] else "granted"
     cert["digest"] = self_digest(cert)
     return cert
@@ -1033,11 +1074,13 @@ def check_observed(cert, observed):
     """A real run's measured deviations (a frontier_exec.py diff report)
     against the certified tolerances. The report must be of this plan,
     must line up with its reference (no structural mismatch) and agree
-    with it outside the certified sites, must carry each opcode's relative
-    error itself, and — when the certificate covers the relaxed GEMM site —
-    must have measured the relaxed kernel: its C++ arm ran at least one
-    relaxed GEMM on one and its reference arm ran exact (review F41, F42,
-    F72)."""
+    with it outside the certified sites, must have compared an output at
+    every certified site and carry its relative error itself, and — when
+    the certificate covers the relaxed GEMM site — must have measured the
+    relaxed kernel: its C++ arm ran at least one relaxed GEMM on one and
+    its reference arm ran exact (review F41, F42, F72). Which relaxed
+    instructions a backend runs relaxed is the backend's: the flag is a
+    permission, and a certified site it ran exact is a valid observation."""
     problems = []
     try:
         rtol = float(observed.get("rtol", 0.0))
@@ -1110,25 +1153,37 @@ def check_observed(cert, observed):
                             f"({len(failures)} failure(s)); the first: "
                             f"{failures[0] if failures else 'none listed'}")
         limits = cert["tolerances"]
-        for name, stat in sorted(observed.get("opcodes", {}).items()):
-            if name in cert["contract"]["sites"]:
-                if "worst_rel" not in stat:
-                    problems.append(f"{name}: the observed report carries no "
-                                    "relative error (worst_rel); regenerate "
-                                    "it with the current frontier_exec.py")
-                    continue
-                measured = float(stat["worst_rel"])
-                limit = (limits.get("relaxed_gemm_rel", limits["site_rel"])
-                         if name == RELAXED_GEMM_SITE else limits["site_rel"])
-                if not measured <= limit:  # NaN fails
-                    problems.append(f"{name}: measured relative error "
-                                    f"{measured:.3e} exceeds the certified "
-                                    f"{limit:.1e}")
-            elif not float(stat.get("worst_ratio", "nan")) <= 1.0:
+        certified = cert["contract"]["sites"]
+        opcodes = observed.get("opcodes", {})
+        # Every certified site, whether or not the report lists it: a site
+        # the run compared nothing at is not inside its tolerance, it is
+        # unmeasured.
+        for name in sorted(certified):
+            stat = opcodes.get(name)
+            if stat is None or not int(stat.get("extents", 0)) > 0:
+                problems.append(f"{name}: the observed run compared no "
+                                "output at this certified site, so it "
+                                "measures nothing about it")
+                continue
+            if "worst_rel" not in stat:
+                problems.append(f"{name}: the observed report carries no "
+                                "relative error (worst_rel); regenerate "
+                                "it with the current frontier_exec.py")
+                continue
+            measured = float(stat["worst_rel"])
+            limit = (limits.get("relaxed_gemm_rel", limits["site_rel"])
+                     if name == RELAXED_GEMM_SITE else limits["site_rel"])
+            if not measured <= limit:  # NaN fails
+                problems.append(f"{name}: measured relative error "
+                                f"{measured:.3e} exceeds the certified "
+                                f"{limit:.1e}")
+        for name, stat in sorted(opcodes.items()):
+            if (name not in certified and
+                    not float(stat.get("worst_ratio", "nan")) <= 1.0):
                 problems.append(f"{name} is not a certified site and must "
                                 "agree with the reference at the diff "
                                 "tolerance")
-    except (KeyError, TypeError, ValueError) as e:
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
         problems.append(f"malformed observed report ({e!r})")
     return problems
 

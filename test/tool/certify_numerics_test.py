@@ -16,6 +16,7 @@
 import contextlib
 import io
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -149,8 +150,6 @@ class CertificateTest(unittest.TestCase):
                  "attn.fwd: observed relative error nan exceeds"),
                 ({"sites": {"attn.fwd": {"instances": 3}}},
                  "attn.fwd: observed relative error nan exceeds"),
-                ({"sites": {"attn.fwd": measured(), "attn.dp": measured()}},
-                 "enforces every measured site"),
                 ({"free_run": dict(free_run, loss_max_rel_dev=2e-4)},
                  "loss_max_rel_dev 2.000e-04 exceeds 1.0e-04"),
                 ({"free_run": dict(free_run, loss_max_rel_dev=nan)},
@@ -177,8 +176,7 @@ class CertificateTest(unittest.TestCase):
         self.assertEqual(cn.check_certificate(edited(good, evidence=dict(
             good["evidence"], free_run=without("val_rel_dev"))), self.plan),
             [])
-        # The fields the checker read before it read the evidence, and
-        # nothing else.
+        # A document that states a verdict and no measurement.
         bare = edited({
             "schema": 1, "kind": cn.CERT_KIND,
             "plan": {"sha256": cn.sha256_file(self.plan)},
@@ -209,30 +207,43 @@ class CertificateTest(unittest.TestCase):
         def report(**over):
             r = {"rtol": 1e-5, "agrees": True, "failures": [],
                  "mismatches": [], "plan_sha256": sha, "plan_hash": "0",
-                 "opcodes": {"attn.fwd": {"worst_ratio": 0.4,
+                 "opcodes": {"attn.fwd": {"extents": 4, "worst_ratio": 0.4,
                                           "worst_rel": 4e-6},
-                             "gemm.nn": {"worst_ratio": 0.2,
+                             "gemm.nn": {"extents": 4, "worst_ratio": 0.2,
                                          "worst_rel": 2e-6}}}
             r.update(over)
             return r
 
         self.assertEqual(cn.check_observed(cert, report()), [])
-        loose = report(opcodes={"attn.fwd": {"worst_ratio": 3.0,
+        loose = report(opcodes={"attn.fwd": {"extents": 4, "worst_ratio": 3.0,
                                              "worst_rel": 3e-5}})
         self.assertIn("attn.fwd: measured", cn.check_observed(cert, loose)[0])
-        stray = report(opcodes={"gemm.nn": {"worst_ratio": 1.5,
-                                            "worst_rel": 1.5e-5}})
+        stray = report(opcodes=dict(report()["opcodes"], **{
+            "gemm.nn": {"extents": 4, "worst_ratio": 1.5,
+                        "worst_rel": 1.5e-5}}))
         self.assertIn("not a certified site",
                       cn.check_observed(cert, stray)[0])
+        # A certified site the run compared nothing at is unmeasured, not
+        # inside its tolerance: absent from the report, or listed with no
+        # extent (frontier_exec.py lists every site of the plan).
+        for opcodes in ({}, {"gemm.nn": report()["opcodes"]["gemm.nn"]},
+                        {"attn.fwd": {"extents": 0, "worst_ratio": 0.0,
+                                      "worst_rel": 0.0}},
+                        {"attn.fwd": {"worst_ratio": 0.0, "worst_rel": 0.0}}):
+            unmeasured = cn.check_observed(cert, report(opcodes=opcodes))
+            self.assertEqual(unmeasured, [
+                "attn.fwd: the observed run compared no output at this "
+                "certified site, so it measures nothing about it"])
         # F41: the relative error is read from the report, not rebuilt from
         # rtol (a lower bound); a NaN cannot pass, nor can a run compared at
         # a tolerance of zero.
-        nan = report(opcodes={"attn.fwd": {"worst_ratio": 0.0,
+        nan = report(opcodes={"attn.fwd": {"extents": 4, "worst_ratio": 0.0,
                                            "worst_rel": float("nan")}})
         self.assertIn("attn.fwd: measured", cn.check_observed(cert, nan)[0])
         for rtol in (0.0, -1e-5, float("inf"), float("nan")):
             self.assertIn("rtol", cn.check_observed(cert, report(rtol=rtol))[0])
-        old = report(opcodes={"attn.fwd": {"worst_ratio": 0.0}})
+        old = report(opcodes={"attn.fwd": {"extents": 4,
+                                           "worst_ratio": 0.0}})
         self.assertIn("no relative error", cn.check_observed(cert, old)[0])
         # F42: the report binds to the plan, and its own verdict counts.
         self.assertIn("different plan", cn.check_observed(
@@ -251,7 +262,7 @@ class CertificateTest(unittest.TestCase):
             agrees=False, failures=[shape], mismatches=[shape]))[0])
         self.assertEqual(cn.check_observed(cert, report(
             agrees=False, failures=["step 1 train #3 attn.fwd @0: ..."],
-            opcodes={"attn.fwd": {"worst_ratio": 3.0,
+            opcodes={"attn.fwd": {"extents": 4, "worst_ratio": 3.0,
                                   "worst_rel": 4e-6}})), [])
         old_report = report(agrees=False,
                             failures=["step 1 train #3 gemm.nn @0: ..."])
@@ -264,12 +275,15 @@ class CertificateTest(unittest.TestCase):
             "sites": ["attn.fwd", cn.RELAXED_GEMM_SITE]},
             tolerances={"site_rel": 1e-5, "relaxed_gemm_rel": 2.0 ** -7,
                         "loss_rel": 1e-4})
-        inside = report(opcodes={cn.RELAXED_GEMM_SITE: {"worst_ratio": 400.0,
-                                                        "worst_rel": 4e-3}},
+        def gemms(worst_rel):
+            return dict(report()["opcodes"], **{cn.RELAXED_GEMM_SITE: {
+                "extents": 6, "worst_ratio": worst_rel / 1e-5,
+                "worst_rel": worst_rel, "cpp_relaxed_executed": 3}})
+
+        inside = report(opcodes=gemms(4e-3),
                         relaxed_instructions=3, cpp_relaxed_executed=3)
         self.assertEqual(cn.check_observed(relaxed, inside), [])
-        outside = report(opcodes={cn.RELAXED_GEMM_SITE: {"worst_ratio": 1e3,
-                                                         "worst_rel": 1e-2}},
+        outside = report(opcodes=gemms(1e-2),
                          relaxed_instructions=3, cpp_relaxed_executed=3)
         self.assertIn("gemm.relaxed: measured",
                       cn.check_observed(relaxed, outside)[0])
@@ -293,9 +307,12 @@ class CertificateTest(unittest.TestCase):
                  "mismatches": [], "plan_sha256": sha, "plan_hash": "0",
                  "cpp_backend": "cpu", "relaxed_modelled": False,
                  "relaxed_instructions": 4, "cpp_relaxed_executed": 4,
-                 "opcodes": {cn.RELAXED_GEMM_SITE: {
-                     "worst_ratio": 300.0, "worst_rel": 3e-3,
-                     "cpp_relaxed_executed": 4}}}
+                 "opcodes": {
+                     "attn.fwd": {"extents": 4, "worst_ratio": 0.4,
+                                  "worst_rel": 4e-6},
+                     cn.RELAXED_GEMM_SITE: {
+                         "extents": 8, "worst_ratio": 300.0,
+                         "worst_rel": 3e-3, "cpp_relaxed_executed": 4}}}
             r.update(over)
             return r
 
@@ -314,11 +331,36 @@ class CertificateTest(unittest.TestCase):
         modelled = cn.check_observed(relaxed, report(relaxed_modelled=True))
         self.assertIn("modelled the relaxed rounding", modelled[0])
         plain = granted(self.plan)
-        unrelaxed = report(opcodes={"attn.fwd": {"worst_ratio": 0.4,
-                                                 "worst_rel": 4e-6}},
-                           agrees=True, failures=[], relaxed_modelled=True)
+        unrelaxed = report(
+            opcodes={"attn.fwd": report()["opcodes"]["attn.fwd"]},
+            agrees=True, failures=[], relaxed_modelled=True)
         del unrelaxed["cpp_relaxed_executed"]
         self.assertEqual(cn.check_observed(plain, unrelaxed), [])
+        # The flag is a permission: which relaxed sites a backend runs
+        # relaxed is its own choice (the CPU keeps the tiled attention
+        # exact, Metal a skinny GEMM), so a certified site that ran exact
+        # is a valid observation — the count is held report-wide only.
+        tiled = granted(self.plan, contract={
+            "family": cn.FLAGGED_FAMILY, "model_lanes": 8,
+            "unit_roundoff": cn.UNIT_ROUNDOFF,
+            "sites": ["attn.fwd.tiled", cn.RELAXED_GEMM_SITE]},
+            tolerances=dict(cn.FAMILY_DEFAULTS[cn.FLAGGED_FAMILY]))
+
+        def attention(executed):
+            return report(opcodes={
+                "attn.fwd.tiled": {"extents": 6, "worst_ratio": 0.4,
+                                   "worst_rel": 4e-6,
+                                   "cpp_relaxed_executed": executed},
+                cn.RELAXED_GEMM_SITE:
+                    report()["opcodes"][cn.RELAXED_GEMM_SITE]})
+
+        self.assertEqual(cn.check_observed(tiled, attention(2)), [])
+        self.assertEqual(cn.check_observed(tiled, attention(0)), [])
+        unmeasured = attention(2)
+        unmeasured["opcodes"]["attn.fwd.tiled"]["extents"] = 0
+        self.assertEqual(cn.check_observed(tiled, unmeasured), [
+            "attn.fwd.tiled: the observed run compared no output at this "
+            "certified site, so it measures nothing about it"])
 
     def test_tolerances_looser_than_the_defaults_are_named(self):
         # F2's decision made visible: each contract family has one table of
@@ -824,6 +866,61 @@ class RelaxedModelTest(unittest.TestCase):
         stat = ex.sites["reduce.rows"]
         self.assertLessEqual(stat["observed_rel"], stat["bound_rel"])
         self.assertGreater(stat["bound_rel"], 1.0)  # vacuous: refuse-worthy
+
+    def test_every_opcode_is_a_site_or_named_as_not_one(self):
+        # A new opcode of the plan ABI (source/plan/instruction.h, restated
+        # by tool/seeml/abi.json and formats.OPCODES, each held to the
+        # header by its own test) fails here until the certifier says
+        # whether its kernel reduces in float64: an opcode in neither table
+        # would be neither relaxed, measured nor enforced.
+        with open(os.path.join(REPO, "tool", "seeml", "abi.json")) as f:
+            abi = json.load(f)["seeu"]["opcodes"]
+        self.assertEqual(abi, {name: code
+                               for code, name in fx.formats.OPCODES.items()})
+        self.assertEqual(sorted(set(cn.SITES) | cn.NOT_SITES),
+                         sorted(abi.values()))
+        self.assertEqual(set(cn.SITES) & cn.NOT_SITES, set())
+        self.assertEqual({abi[name] for name in ("attn.fwd.seg",
+                                                 "sqnorm.accum")}
+                         - set(cn.SITES), set())
+
+    def test_a_non_finite_site_error_stays_in_the_evidence(self):
+        # max(0.0, nan) is 0.0, which would record a site whose relaxed or
+        # exact result is NaN as measured with no error at all.
+        nan = float("nan")
+        self.assertTrue(math.isnan(cn.worse(0.0, nan)))
+        self.assertTrue(math.isnan(cn.worse(nan, 1.0)))
+        self.assertEqual(cn.worse(1.0, 2.0), 2.0)
+        self.assertEqual(cn.worse(2.0, 1.0), 2.0)
+        self.assertEqual(cn.worse(1.0, math.inf), math.inf)
+        rows, cols = 8, 2
+        size = 4 * rows * cols
+        plan = fx.Plan(fixtures.assemble(
+            4 * (2 * rows * cols + 16),
+            train=[(10, 0, (0, 2 * size, N, N), (rows, cols, 0)),
+                   (10, 0, (size, 2 * size + 16, N, N), (rows, cols, 0))]))
+        ex = cn.LockstepExecutor(plan, 8)
+        poisoned = np.ones((rows, cols), "<f4")
+        poisoned[3, 1] = nan
+        ex.mem.stage(0, poisoned.tobytes())
+        ex.mem.stage(size, np.ones((rows, cols), "<f4").tobytes())
+        with np.errstate(all="ignore"):
+            ex.execute("train")
+        # The first instruction's NaN outlives the second's clean sums.
+        stat = ex.sites["reduce.rows"]
+        self.assertEqual(stat["instances"], 2)
+        self.assertTrue(math.isnan(stat["observed_rel"]), stat)
+        self.assertTrue(math.isnan(stat["by_opcode"]["reduce.rows"]), stat)
+        # ... and refuses, by name, where the verdict is taken.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "p.seeu")
+            with open(path, "wb") as f:
+                f.write(fixtures.assemble(64))
+            cert = certificate(path, contract={
+                "family": cn.FAMILY, "sites": ["reduce.rows"]},
+                evidence={"sites": ex.sites})
+        self.assertEqual(cert["reasons"], [
+            "reduce.rows: observed relative error nan exceeds 1.0e-05"])
 
     def test_the_flagged_contract_relaxes_only_what_the_plan_marks(self):
         # F2 (#130): under P3's contract the relaxed arm recomputes every
@@ -1389,6 +1486,42 @@ class CertifyPlansTest(unittest.TestCase):
                             "cover" in p for p in problems), problems)
         # The packer accepts the plan beside its certificate.
         self.assertEqual(run(pack_update, [pkg])[0], 0)
+        # A measured run verifies the certificate on either backend, each
+        # taking the permission where it chooses to: every certified site
+        # was compared, and at least one relaxed instruction ran relaxed.
+        # The CPU keeps the tiled attention on its exact kernels (and, on
+        # a build without Accelerate, the GEMMs too: exact against exact,
+        # which vouches for nothing).
+        for backend in ("cpu", "metal"):
+            with self.subTest(backend=backend):
+                diff = os.path.join(self.dir, f"diff_tiled_{backend}.json")
+                status, log = run(fx, [
+                    "diff", os.path.join(pkg, cn.PLAN_FILE), "--corpus",
+                    corpus, "--probe", fixtures.PROBE, "--steps", "1",
+                    "--cpp-backend", backend, "--report", diff])
+                if backend == "metal" and status != 0 and (
+                        sys.platform != "darwin" or
+                        "no Metal device" in log or
+                        "Metal backend is not built" in log):
+                    self.skipTest("no Metal device: " + log.strip()[-200:])
+                self.assertEqual(status, 0, log)
+                with open(diff) as f:
+                    observed = json.load(f)
+                for name in cert["contract"]["sites"]:
+                    self.assertGreater(observed["opcodes"][name]["extents"],
+                                       0)
+                if backend == "cpu":
+                    for name in attention:
+                        self.assertEqual(observed["opcodes"][name][
+                            "cpp_relaxed_executed"], 0)
+                status, log = run(cn, [
+                    "verify", os.path.join(pkg, cn.CERT_FILE), "--plan",
+                    pkg, "--observed", diff])
+                if observed["cpp_relaxed_executed"]:
+                    self.assertEqual(status, 0, log)
+                else:
+                    self.assertEqual(status, 3, log)
+                    self.assertIn("on the exact kernels", log)
 
     def test_a_tolerance_the_plan_cannot_meet_is_a_refusal(self):
         pkg = self.compile("mlp", "mlp.smf", 8, "--clip-norm", "0.5")
@@ -1419,6 +1552,35 @@ class CertifyPlansTest(unittest.TestCase):
                                        "--steps", "5"])
                 self.assertEqual(status, 0, log)
 
+
+    def test_the_masked_forward_and_the_global_clip_are_certified_sites(self):
+        # Opcodes 56 and 53 reduce in float64 as attn.fwd and clip.norm do:
+        # the certificate of a segment-mask or global-clip plan prices them.
+        for name, model, corpus, batch, flags, site, extra in (
+                ("dec_segment", os.path.join("segdec", "decoder.smf"),
+                 os.path.join("segdec", "corpus.sds"), 12,
+                 ("--segment-mask", "on", "--attention", "cached",
+                  "--lora-rank", "4"), "attn.fwd.seg",
+                 ("--val-fraction", "0.25")),
+                ("mlp_clip_global", "mlp.smf", "class.sds", 8,
+                 ("--clip-mode", "global", "--clip-norm", "0.05"),
+                 "sqnorm.accum", ())):
+            with self.subTest(site=site):
+                pkg = self.compile(name, model, batch, *flags)
+                plan = fx.Plan.load(os.path.join(pkg, cn.PLAN_FILE))
+                self.assertIn(site, plan.histogram())
+                status, log = run(cn, ["certify", pkg, "--corpus",
+                                       os.path.join(self.dir, corpus),
+                                       "--steps", "3", *extra])
+                self.assertEqual(status, 0, log)
+                with open(os.path.join(pkg, cn.CERT_FILE)) as f:
+                    cert = json.load(f)
+                self.assertEqual(cert["verdict"], "granted")
+                self.assertIn(site, cert["contract"]["sites"])
+                stat = cert["evidence"]["sites"][site]
+                self.assertGreater(stat["instances"], 0)
+                self.assertGreater(stat["observed_rel"], 0.0)  # relaxed
+                self.assertLessEqual(stat["observed_rel"], stat["bound_rel"])
 
     def test_the_8bit_moment_steps_fused_clip_is_a_certified_site(self):
         # #192 review: opcode 58 carries the fused clip as 18 does, so its
