@@ -333,7 +333,7 @@ struct PlanHeader {
   uint64_t label_ref = kNullRef;
   uint64_t label_bytes = 0;  // bytes copied per batch
   uint32_t label_kind = 0;   // 0 = none, 1 = class indices (i32), 2 = dense f32
-  uint32_t optimizer_kind = 1;
+  uint32_t optimizer_kind = 1;  // OptimizerKind; any other word is refused
 
   uint64_t loss_ref = kNullRef;  // scalar loss slot (read after each step)
 
@@ -344,9 +344,12 @@ struct PlanHeader {
   uint64_t merge_instr_count = 0;
   uint64_t rodata_offset = 0;  // frozen source (+teacher) weights
   uint64_t rodata_size = 0;
-  uint64_t persist_init_offset = 0;  // initial image of the persistent segment
-  uint64_t persist_init_size = 0;    // == persistent_size
-  uint64_t emit_table_offset = 0;    // EmitEntry[emit_count]
+  // The initial image the loader copies to the arena's first bytes (the
+  // rest starts zeroed). The compiler writes persistent_size bytes; the
+  // loader requires only that the image lie in the plan and fit the arena.
+  uint64_t persist_init_offset = 0;
+  uint64_t persist_init_size = 0;
+  uint64_t emit_table_offset = 0;  // EmitEntry[emit_count]
   uint64_t emit_count = 0;
 
   // Optimizer hyperparameters (single parameter group).
@@ -376,7 +379,7 @@ struct PlanHeader {
   uint64_t plan_hash = 0;
 
   // --- v2: LR schedule (applied by the runtime on top of `lr`).
-  uint32_t lr_schedule = 0;  // LrSchedule
+  uint32_t lr_schedule = 0;  // LrSchedule; any other word is refused
   // --- v11: the N tile of the CPU blocked GEMM (0 = the runtime default).
   uint32_t gemm_tile_n = 0;
   uint64_t warmup_steps = 0;

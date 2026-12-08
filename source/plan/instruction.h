@@ -84,6 +84,7 @@ enum class OpCode : uint16_t {
   kReluFwd = 7,    // out = max(x, 0)        in: x, out;    out[0] = count
   kReluBwd = 8,    // dx = x <= 0 ? 0 : dy   in: dy, x, dx; out[0] = count
   kScale = 9,      // out = alpha * x        in: x, out, alpha_bits; out[0] = count
+                   // (alpha: a finite float)
   kReduceRows = 10,  // db[M] = sum_n dY[N,M]  in: dy, db;  out[0..1] = N, M
   // Losses (fwd caches what the bwd kernel needs; scalar loss slot).
   kSoftmaxXEntFwd = 11,  // in: logits, labels(i32), loss, probs; out[0..1]=N,C
@@ -107,7 +108,7 @@ enum class OpCode : uint16_t {
   kSgdStep = 17,    // in: p, g;             out[0] = count, out[1] = clip bits
   kAdamWStep = 18,  // in: p, g, m, v;       out[0] = count, out[1] = clip bits
   // Utility.
-  kFill = 19,  // in: dst, f32 value bits;   out[0] = count
+  kFill = 19,  // in: dst, f32 value bits;   out[0] = count (value: finite)
   kCopy = 20,  // in: src, dst;              out[0] = count (floats)
   // Elementwise (v2).
   kMulEW = 21,    // out = x * y             in: x, y, out; out[0] = count
@@ -574,14 +575,16 @@ inline constexpr uint16_t kFlagGemmAddend = 1u << 3;
 inline constexpr uint16_t kFlagQ8ColScale = 1u << 4;  // in[3] = scales ref
 // --- Immediate floats (CR1 #142). ---------------------------------------------
 // Every float an instruction carries as bits is proven finite and within a
-// stated range by the validator before any kernel multiplies by it: the
-// accumulating GEMM's alpha (kGemmAccNN's in[3], low word; the high word
-// zero) finite; the standalone clip threshold (kClipNorm's in[1]) and the fused one (the
-// optimizer steps' out[1]; 0 = absent) finite and positive; the per-tensor
-// int8 dequant scale (the q8 GEMMs' in[3] without kFlagQ8ColScale) finite
-// and positive, and each per-column scale likewise (read from rodata by
-// the load contract); the distillation temperature (the KL words' low
-// half) finite and within [kKlTemperatureMin, kKlTemperatureMax] — a
+// stated range by the validator before any kernel multiplies by it or
+// stores it: the accumulating GEMM's alpha (kGemmAccNN's in[3]), kScale's
+// alpha (in[2]) and kFill's value (in[1]) finite, in the low word with the
+// high word zero; the standalone clip threshold (kClipNorm's in[1]) and
+// the fused one (the optimizer steps' out[1]; 0 = absent) finite and
+// positive; the per-tensor int8 dequant scale (the q8 GEMMs' in[3] without
+// kFlagQ8ColScale) finite and positive, and each per-column scale likewise
+// (read from rodata by the load contract); the distillation temperature
+// (the KL words' low half) finite and within
+// [kKlTemperatureMin, kKlTemperatureMax] — a
 // non-positive T inverts or dissolves both softmaxes, and the bounds keep
 // logits / T representable at either end. The compiler's config check and
 // the CLI apply the same bounds, so the three agree by construction.

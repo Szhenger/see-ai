@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include "compiler/driver/update_compiler.h"
@@ -1266,6 +1267,62 @@ TEST(PlanValidator, ImmediateFloatsAreFiniteAndInRange) {
   q8.flags = up::kFlagQ8ColScale;
   q8.in[3] = up::MakeRodataRef(64);  // 4 floats, past B's 16 int8 bytes
   EXPECT_OK(ValidateInstruction(q8, kArena, kRodata, up::kSeeuVersion));
+  // The standalone scale's alpha and the fill's value: one multiplies every
+  // element and the other is stored into every element, so each is held as
+  // the same scale inside a kFusedMap is. Zero and a subnormal are values;
+  // a word nobody set (kNullRef) is not.
+  up::UpdateInstruction scale;
+  scale.opcode = static_cast<uint16_t>(up::OpCode::kScale);
+  scale.in[0] = up::MakeArenaRef(0);
+  scale.in[1] = up::MakeArenaRef(64);
+  scale.out[0] = 16;
+  up::UpdateInstruction fill;
+  fill.opcode = static_cast<uint16_t>(up::OpCode::kFill);
+  fill.in[0] = up::MakeArenaRef(0);
+  fill.out[0] = 16;
+  for (const float ok : {2.0f, -0.5f, 0.0f, -0.0f, 1e-42f}) {
+    scale.in[2] = f32(ok);
+    fill.in[1] = f32(ok);
+    EXPECT_OK(ValidateInstruction(scale, kArena, kRodata, up::kSeeuVersion));
+    EXPECT_OK(ValidateInstruction(fill, kArena, kRodata, up::kSeeuVersion));
+  }
+  for (const uint64_t bad : {f32(nan), f32(INFINITY), f32(-INFINITY),
+                             f32(2.0f) | (uint64_t{1} << 40), up::kNullRef}) {
+    scale.in[2] = bad;
+    fill.in[1] = bad;
+    refused(scale, up::kSeeuVersion, "scale alpha must be a finite float");
+    refused(fill, up::kSeeuVersion, "fill value must be a finite float");
+  }
+}
+
+TEST(PlanContract, TheHeadersEnumWordsEachNameAnEnumerator) {
+  // The engine runs the cosine schedule for one value of lr_schedule and a
+  // constant rate for every other, so an unknown word would train at the
+  // wrong rate without a word; optimizer_kind is held the same way.
+  up::SmfModel model = MakeMlp(6, 10, 3, 1);
+  ASSERT_OK_AND_ASSIGN(up::CompiledUpdate compiled,
+                       up::UpdateCompiler(BaseConfig(4)).Compile(model));
+  up::PlanHeader good;
+  std::memcpy(&good, compiled.plan.data(), sizeof(good));
+  const uint64_t size = compiled.plan.size();
+  for (const uint32_t known : {0u, 1u}) {
+    up::PlanHeader h = good;
+    h.lr_schedule = known;
+    EXPECT_OK(VerifyPlanContract(h, size));
+    h = good;
+    h.optimizer_kind = known;
+    EXPECT_OK(VerifyPlanContract(h, size));
+  }
+  for (const uint32_t unknown : {2u, 7u, 99u, 0xFFFFFFFFu}) {
+    up::PlanHeader h = good;
+    h.lr_schedule = unknown;
+    EXPECT_ERROR_CONTAINS(VerifyPlanContract(h, size),
+                          "lr_schedule " + std::to_string(unknown));
+    h = good;
+    h.optimizer_kind = unknown;
+    EXPECT_ERROR_CONTAINS(VerifyPlanContract(h, size),
+                          "optimizer_kind " + std::to_string(unknown));
+  }
 }
 
 }  // namespace
