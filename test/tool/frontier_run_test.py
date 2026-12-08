@@ -427,6 +427,12 @@ class LossRuleTest(unittest.TestCase):
                       "is nan", base[0])
         self.assertIn("SeeML / gpu / f32: step-0 validation loss 4.0000 vs "
                       "MLX-LM LoRA's 1.0000", base[1])
+        # The runner writes a non-finite loss as JSON null.
+        null = fr.parity_problems([a_row("torch.compile", "f32"),
+                                   a_row("SeeML", "f32",
+                                         val_loss=[None, None])])
+        self.assertEqual(len(null), 1, null)
+        self.assertIn("step-0 validation loss is None", null[0])
         # An int8 row's loss is exempt from the comparison, not from being
         # a number.
         self.assertEqual(len(fr.parity_problems([

@@ -1143,13 +1143,20 @@ def parity_problems(rows, geom=None, rank=None, val0_tol=0.02):
     # (or as the base the other rows agree with). A --skip-eval row scored
     # nothing and is left out (loss_rule_exclusions says which).
     scored = [r for r in rows if r.get("val_loss") and not r.get("skip_eval")]
+
+    def step0(r):
+        # The runner writes a non-finite loss as JSON null.
+        v = r["val_loss"][0]
+        return v if isinstance(v, (int, float)) and not isinstance(
+            v, bool) and math.isfinite(v) else None
+
     for r in scored:
-        if not math.isfinite(r["val_loss"][0]):
+        if step0(r) is None:
             problems.append(f"{row_name(r)}: step-0 validation loss is "
                             f"{r['val_loss'][0]!r}, not a number the loss "
                             "rule can compare")
     ref = [r for r in scored if "int8" not in r["precision"]
-           and math.isfinite(r["val_loss"][0])]
+           and step0(r) is not None]
     if len(ref) > 1:
         base = ref[0]["val_loss"][0]
         for r in ref[1:]:
