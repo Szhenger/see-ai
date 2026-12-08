@@ -38,7 +38,36 @@ std::string UniqueTmpPath(const std::string& path) {
 // The injected write fault (CR4 #145 F08): tests only, consumed once.
 std::atomic<int> g_write_fault{0};
 
+/// The one way a sidecar comes to exist: under a unique name, created and
+/// never opened — a file or symlink already at that name is left alone and
+/// the next name tried (a dead writer whose pid this process now carries
+/// can have left one). Whoever gets a handle back wrote every byte in the
+/// file, so removing it on failure removes nothing of anyone else's.
+platform::FileHandle CreateSidecar(const std::string& path,
+                                   std::string* sidecar) {
+  constexpr int kAttempts = 16;
+  for (int attempt = 0; attempt < kAttempts; ++attempt) {
+    std::string name = UniqueTmpPath(path);
+    const platform::FileHandle f = platform::CreateExclusive(name);
+    if (f == platform::kNoFile) continue;
+    *sidecar = std::move(name);
+    return f;
+  }
+  return platform::kNoFile;
+}
+
 }  // namespace
+
+std::FILE* OpenSidecarStream(const std::string& path, std::string* sidecar) {
+  const platform::FileHandle f = CreateSidecar(path, sidecar);
+  if (f == platform::kNoFile) return nullptr;
+  std::FILE* stream = platform::StreamOver(f);
+  if (stream == nullptr) {
+    platform::RemoveFile(*sidecar);
+    sidecar->clear();
+  }
+  return stream;
+}
 
 uint64_t CollectDeadSidecars(const std::string& path) {
   const size_t slash = path.find_last_of('/');
@@ -82,16 +111,16 @@ std::expected<void, std::string> WriteFileDurable(
 std::expected<void, std::string> WriteFileDurable(
     const std::string& path, std::span<const ByteSpan> parts,
     DurableWriteStats* stats) {
-  const std::string tmp = UniqueTmpPath(path);
+  std::string tmp;
   DurableWriteStats cost;
   // Every OS call is the platform seam's (#202 item 4); the discipline is
   // this function's: every byte's write status checked (no buffer whose
   // final flush nobody sees), the data synced before the replace, a replace
   // that installs over an existing file, and the replace itself persisted.
-  const platform::FileHandle f = platform::CreateForWrite(tmp);
+  const platform::FileHandle f = CreateSidecar(path, &tmp);
   if (f == platform::kNoFile)
     return diag::persisting::Error(diag::persisting::kDurableIo,
-                                   "cannot write '" + tmp + "'");
+                                   "cannot create a sidecar of '" + path + "'");
   // Every failure past this point removes the sidecar (CR4 #145 F08): a
   // partial temp file beside the destination is a stray no later writer
   // reuses and a reader can mistake for a checkpoint.
@@ -245,48 +274,37 @@ CommitLock::~CommitLock() { platform::ReleaseLock(handle_); }
 std::expected<DurableFileEdit, std::string> DurableFileEdit::Begin(
     const std::string& source, const std::string& dest) {
   DurableFileEdit edit;
-  edit.tmp_ = dest + ".tmp";
   edit.dest_ = dest;
-
-  {
-    std::ifstream in(source, std::ios::binary);
-    if (!in)
-      return diag::persisting::Error(diag::persisting::kDurableIo,
-                                     "cannot open '" + source + "'");
-    std::ofstream out(edit.tmp_, std::ios::binary | std::ios::trunc);
-    if (!out)
-      return diag::persisting::Error(diag::persisting::kDurableIo,
-                                     "cannot write '" + edit.tmp_ + "'");
-    std::vector<char> buf(1u << 20);
-    while (in) {
-      in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-      const std::streamsize got = in.gcount();
-      if (got <= 0) break;
-      out.write(buf.data(), got);
-      if (!out)
-        return diag::persisting::Error(diag::persisting::kDurableIo,
-                                       "short write to '" + edit.tmp_ + "'");
-      edit.size_ += static_cast<uint64_t>(got);
-    }
-    if (in.bad())
-      return diag::persisting::Error(diag::persisting::kDurableIo,
-                                     "cannot read '" + source + "'");
-    // The final sub-buffer chunk may still sit in the filebuf; the
-    // destructor's flush swallows failure, which would leave a silently
-    // truncated sidecar that passes every size_-based bounds check (size_
-    // was counted from the SOURCE reads). Flush and close explicitly —
-    // close sets failbit when the flush fails.
-    out.flush();
-    out.close();
-    if (!out)
-      return diag::persisting::Error(diag::persisting::kDurableIo,
-                                     "cannot flush '" + edit.tmp_ + "'");
-  }
-
-  edit.f_ = std::fopen(edit.tmp_.c_str(), "r+b");
+  std::ifstream in(source, std::ios::binary);
+  if (!in)
+    return diag::persisting::Error(diag::persisting::kDurableIo,
+                                   "cannot open '" + source + "'");
+  // tmp_ is named only once the sidecar is this edit's own creation: the
+  // destructor removes tmp_, and must never remove a file it found.
+  edit.f_ = OpenSidecarStream(dest, &edit.tmp_);
   if (!edit.f_)
     return diag::persisting::Error(diag::persisting::kDurableIo,
-                                   "cannot reopen '" + edit.tmp_ + "'");
+                                   "cannot create a sidecar of '" + dest + "'");
+  std::vector<char> buf(1u << 20);
+  while (in) {
+    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    const std::streamsize got = in.gcount();
+    if (got <= 0) break;
+    const size_t n = static_cast<size_t>(got);
+    if (std::fwrite(buf.data(), 1, n, edit.f_) != n)
+      return diag::persisting::Error(diag::persisting::kDurableIo,
+                                     "short write to '" + edit.tmp_ + "'");
+    edit.size_ += n;
+  }
+  if (in.bad())
+    return diag::persisting::Error(diag::persisting::kDurableIo,
+                                   "cannot read '" + source + "'");
+  // The copy's tail may still sit in the stream's buffer, and a caller
+  // hashes the sidecar by path before patching it: every byte reaches the
+  // file here, or the edit fails (size_ was counted from the source reads).
+  if (std::fflush(edit.f_) != 0)
+    return diag::persisting::Error(diag::persisting::kDurableIo,
+                                   "cannot flush '" + edit.tmp_ + "'");
   return edit;
 }
 

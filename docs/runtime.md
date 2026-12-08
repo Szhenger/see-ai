@@ -202,7 +202,7 @@ While step s computes, someone could already be gathering batch s+1. That someon
 
 Suppose the device loses power halfway through writing the updated model. What's on disk? Half a file. Worse: even a *completed* `write()` may still be sitting in OS caches, and the power cut eats it. It turns out crash-safe persistence has a standard liturgy, and `durable_io.cc` follows it exactly:
 
-1. Write everything to a **sidecar** file (`path + ".tmp"`), looping on partial writes and retrying `EINTR`.
+1. Write everything to a **sidecar** file, looping on partial writes and retrying `EINTR`. The sidecar is always a file the writer itself creates, under a name no other writer has (`path + ".tmp.<pid>.<n>"`) and with a create that refuses whatever already holds that name instead of opening it: an existing file is never truncated, a symlink never followed, and the only sidecar a failed write removes is its own. The model commit's ranged editor and the runner's `--report` stage their bytes the same way.
 2. Sync the sidecar — force the bytes out of the cache onto the medium. Not optional; a failed sync fails the operation. On macOS that is `fcntl(F_FULLFSYNC)`: `fsync` there hands the bytes to the drive and returns while they may still sit in the drive's own cache, and its man page sends anything that needs write ordering to `F_FULLFSYNC` (a filesystem without it gets `fsync`). Everywhere else it is `fsync`.
 3. `rename(tmp, path)` — POSIX guarantees this is **atomic**: any observer sees the old file or the new file, never a mixture.
 4. Sync the *directory* the same way, best-effort — the rename itself is a directory entry that also needs to reach the medium.

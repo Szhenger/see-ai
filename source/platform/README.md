@@ -12,8 +12,8 @@ the Win32 branches the tree already had.
   `PeakRssBytes`, the process's resident peak, used by the runtime screen and
   seeml-bench.
 - **`durable.h`:** every OS call the storage role makes (#202 item 4).
-  - The sidecar write: `CreateForWrite`, `WriteSome`, `SyncFile`,
-    `CloseFile`, `RemoveFile`.
+  - The sidecar write: `CreateExclusive`, `StreamOver`, `WriteSome`,
+    `SyncFile`, `CloseFile`, `RemoveFile`.
   - The replace: `AtomicReplace`, `ParentDirectory`, `SyncParentDirectory`.
   - The in-place edit: `SyncStream`, `SeekStream` (64-bit).
   - The commit lock: `TryLockExclusive`, `ReleaseLock`.

@@ -1023,8 +1023,8 @@ struct ReportContext {
   if (report_path.empty()) return outputs_ok;
   // Staged and renamed into place, every write checked: a truncated
   // report under the real name is worse than none (CR4 #145 F66).
-  const std::string staged = report_path + ".tmp";
-  std::FILE* f = seeml::platform::OpenStreamForWrite(staged);
+  std::string staged;
+  std::FILE* f = seeml::update_rt::OpenSidecarStream(report_path, &staged);
   if (!f) {
     std::fprintf(stderr, "seeml-update: cannot write --report '%s'\n",
                  report_path.c_str());

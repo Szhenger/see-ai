@@ -11,10 +11,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <numeric>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -155,6 +157,15 @@ TEST(DurableIo, CommitLockIsExclusivePerTarget) {
   EXPECT_TRUE(CommitLock::Acquire(target).has_value());
 }
 
+/// The names in `dir`, sorted.
+std::vector<std::string> NamesIn(const std::filesystem::path& dir) {
+  std::vector<std::string> names;
+  for (const auto& e : std::filesystem::directory_iterator(dir))
+    names.push_back(e.path().filename().string());
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
 TEST(DurableIo, DurableFileEditPatchesACopyAndDiscardsOnAbort) {
   ScopedTempDir dir;
   const std::string src = dir.File("src.bin");
@@ -171,8 +182,7 @@ TEST(DurableIo, DurableFileEditPatchesACopyAndDiscardsOnAbort) {
     const uint8_t patch[4] = {0xAA, 0xBB, 0xCC, 0xDD};
     ASSERT_OK(edit.WriteAt(16, patch, sizeof(patch)));
   }
-  EXPECT_FALSE(std::ifstream(dst).good());
-  EXPECT_FALSE(std::ifstream(dst + ".tmp").good());
+  EXPECT_TRUE(NamesIn(dir.path()) == std::vector<std::string>{"src.bin"});
 
   {
     ASSERT_OK_AND_ASSIGN(auto edit, DurableFileEdit::Begin(src, dst));
@@ -194,6 +204,146 @@ TEST(DurableIo, DurableFileEditPatchesACopyAndDiscardsOnAbort) {
   // The source is untouched.
   ASSERT_OK_AND_ASSIGN(auto src_bytes, ReadFileBytes(src));
   EXPECT_TRUE(src_bytes == bytes);
+  const std::vector<std::string> both{"dst.bin", "src.bin"};
+  EXPECT_TRUE(NamesIn(dir.path()) == both);
+}
+
+/// One edit of `src` into `dst` that sets byte 0 to 0xEE, then commits or
+/// is abandoned.
+std::expected<void, std::string> EditFirstByte(const std::string& src,
+                                               const std::string& dst,
+                                               bool commit) {
+  auto edit = DurableFileEdit::Begin(src, dst);
+  if (!edit) return std::unexpected(edit.error());
+  const uint8_t patch = 0xEE;
+  if (auto r = edit->WriteAt(0, &patch, 1); !r) return r;
+  return commit ? edit->Commit() : std::expected<void, std::string>{};
+}
+
+// The sidecar is a file the edit creates under a name of its own. The
+// three tests below put something else at `<dest>.tmp`, the name a staged
+// write is commonly given — the source itself, a symlink, a stale file —
+// and hold that an abandoned, a refused and a committed edit all leave it
+// exactly as it was.
+
+TEST(DurableIo, DurableFileEditKeepsASourceNamedLikeASidecar) {
+  ScopedTempDir dir;
+  const std::string dst = dir.File("m.smf");
+  const std::string src = dst + ".tmp";
+  const std::vector<uint8_t> bytes(4096, 7);
+  ASSERT_OK(WriteFileDurable(src, bytes.data(), bytes.size()));
+
+  ASSERT_OK(EditFirstByte(src, dst, /*commit=*/false));
+  ASSERT_OK_AND_ASSIGN(auto after_abort, ReadFileBytes(src));
+  EXPECT_TRUE(after_abort == bytes);
+  EXPECT_TRUE(NamesIn(dir.path()) == std::vector<std::string>{"m.smf.tmp"});
+
+  ASSERT_OK(EditFirstByte(src, dst, /*commit=*/true));
+  ASSERT_OK_AND_ASSIGN(auto after_commit, ReadFileBytes(src));
+  EXPECT_TRUE(after_commit == bytes);
+  std::vector<uint8_t> patched = bytes;
+  patched[0] = 0xEE;
+  ASSERT_OK_AND_ASSIGN(auto committed, ReadFileBytes(dst));
+  EXPECT_TRUE(committed == patched);
+}
+
+#ifndef _WIN32
+TEST(DurableIo, DurableFileEditNeverWritesThroughALinkBesideTheDestination) {
+  ScopedTempDir dir;
+  const std::string src = dir.File("src.smf");
+  const std::string dst = dir.File("o.smf");
+  const std::string victim = dir.File("victim.bin");
+  const std::string link = dst + ".tmp";
+  const std::vector<uint8_t> bytes(4096, 7);
+  const std::vector<uint8_t> precious{'p', 'r', 'e', 'c', 'i', 'o', 'u', 's'};
+  ASSERT_OK(WriteFileDurable(src, bytes.data(), bytes.size()));
+  ASSERT_OK(WriteFileDurable(victim, precious.data(), precious.size()));
+  std::filesystem::create_symlink(victim, link);
+
+  ASSERT_OK(EditFirstByte(src, dst, /*commit=*/false));
+  ASSERT_OK_AND_ASSIGN(auto after_abort, ReadFileBytes(victim));
+  EXPECT_TRUE(after_abort == precious);
+  EXPECT_TRUE(std::filesystem::is_symlink(link));
+
+  ASSERT_OK(EditFirstByte(src, dst, /*commit=*/true));
+  ASSERT_OK_AND_ASSIGN(auto after_commit, ReadFileBytes(victim));
+  EXPECT_TRUE(after_commit == precious);
+  EXPECT_TRUE(std::filesystem::is_symlink(link));
+  EXPECT_TRUE(
+      std::filesystem::is_regular_file(std::filesystem::symlink_status(dst)));
+  std::vector<uint8_t> patched = bytes;
+  patched[0] = 0xEE;
+  ASSERT_OK_AND_ASSIGN(auto committed, ReadFileBytes(dst));
+  EXPECT_TRUE(committed == patched);
+}
+
+TEST(DurableIo, ASidecarNameAlreadyTakenIsLeftAloneAndTheNextOneUsed) {
+  // The create is exclusive, not merely unlikely to collide: a link put
+  // at the very name the next sidecar would take is neither followed nor
+  // replaced, and the edit goes through under the name after it.
+  ScopedTempDir dir;
+  const std::string src = dir.File("src.smf");
+  const std::string dst = dir.File("o.smf");
+  const std::string victim = dir.File("victim.bin");
+  const std::vector<uint8_t> bytes(4096, 7);
+  const std::vector<uint8_t> precious{'p', 'r', 'e', 'c', 'i', 'o', 'u', 's'};
+  ASSERT_OK(WriteFileDurable(src, bytes.data(), bytes.size()));
+  ASSERT_OK(WriteFileDurable(victim, precious.data(), precious.size()));
+  std::string last;
+  {
+    ASSERT_OK_AND_ASSIGN(auto edit, DurableFileEdit::Begin(src, dst));
+    last = edit.sidecar_path();
+  }
+  const size_t dot = last.find_last_of('.');
+  ASSERT_TRUE(dot != std::string::npos);
+  const std::string next =
+      last.substr(0, dot + 1) +
+      std::to_string(std::stoull(last.substr(dot + 1)) + 1);
+  std::filesystem::create_symlink(victim, next);
+
+  ASSERT_OK(EditFirstByte(src, dst, /*commit=*/true));
+  ASSERT_OK_AND_ASSIGN(auto after, ReadFileBytes(victim));
+  EXPECT_TRUE(after == precious);
+  EXPECT_TRUE(std::filesystem::is_symlink(next));
+  EXPECT_TRUE(
+      std::filesystem::is_regular_file(std::filesystem::symlink_status(dst)));
+  std::vector<uint8_t> patched = bytes;
+  patched[0] = 0xEE;
+  ASSERT_OK_AND_ASSIGN(auto committed, ReadFileBytes(dst));
+  EXPECT_TRUE(committed == patched);
+}
+#endif
+
+TEST(DurableIo, DurableFileEditLeavesAStaleSidecarNameAsItWas) {
+  ScopedTempDir dir;
+  const std::string src = dir.File("src.smf");
+  const std::string dst = dir.File("o.smf");
+  const std::string stale = dst + ".tmp";
+  const std::vector<uint8_t> bytes(4096, 7);
+  const std::vector<uint8_t> left{'s', 't', 'a', 'l', 'e'};
+  ASSERT_OK(WriteFileDurable(src, bytes.data(), bytes.size()));
+  ASSERT_OK(WriteFileDurable(stale, left.data(), left.size()));
+  auto stale_is_whole = [&] {
+    auto now = ReadFileBytes(stale);
+    return now.has_value() && *now == left;
+  };
+
+  // An edit refused before it has a sidecar removes nothing either.
+  EXPECT_ERROR(EditFirstByte(dir.File("absent.smf"), dst, /*commit=*/true));
+  EXPECT_TRUE(stale_is_whole());
+  ASSERT_OK(EditFirstByte(src, dst, /*commit=*/false));
+  EXPECT_TRUE(stale_is_whole());
+
+  // It does not block the commit, nor a second one made in place.
+  std::vector<uint8_t> patched = bytes;
+  patched[0] = 0xEE;
+  ASSERT_OK(EditFirstByte(src, dst, /*commit=*/true));
+  ASSERT_OK(EditFirstByte(dst, dst, /*commit=*/true));
+  ASSERT_OK_AND_ASSIGN(auto committed, ReadFileBytes(dst));
+  EXPECT_TRUE(committed == patched);
+  EXPECT_TRUE(stale_is_whole());
+  const std::vector<std::string> all{"o.smf", "o.smf.tmp", "src.smf"};
+  EXPECT_TRUE(NamesIn(dir.path()) == all);
 }
 
 TEST(Checkpoint, RoundTripsTheSegmentAndStep) {

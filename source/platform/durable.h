@@ -16,6 +16,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 #else
+#include <fcntl.h>
 #include <io.h>
 #include <windows.h>
 #endif
@@ -53,6 +54,23 @@ inline FileHandle CreateForWrite(const std::string& path) {
 #else
   HANDLE h = ::CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  return h == INVALID_HANDLE_VALUE ? kNoFile : reinterpret_cast<FileHandle>(h);
+#endif
+}
+
+/// Creates `path` for reading and writing, and only creates: kNoFile when
+/// anything already has that name — a symlink included, which is never
+/// followed. The mode is CreateForWrite's. Others may read the file while
+/// it is open (the commit hashes its sidecar by path before patching it).
+inline FileHandle CreateExclusive(const std::string& path) {
+#ifndef _WIN32
+  const int fd =
+      ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+  return fd < 0 ? kNoFile : static_cast<FileHandle>(fd);
+#else
+  HANDLE h =
+      ::CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
   return h == INVALID_HANDLE_VALUE ? kNoFile : reinterpret_cast<FileHandle>(h);
 #endif
 }
@@ -160,6 +178,25 @@ inline void RemoveFile(const std::string& path) {
   return f;
 #else
   return std::fopen(path.c_str(), "wb");
+#endif
+}
+
+/// A binary read/write stdio stream over `f`, a CreateExclusive handle,
+/// which the stream then owns; nullptr on failure, with `f` closed.
+[[nodiscard]] inline std::FILE* StreamOver(FileHandle f) {
+#ifndef _WIN32
+  std::FILE* stream = ::fdopen(static_cast<int>(f), "w+b");
+  if (stream == nullptr) ::close(static_cast<int>(f));
+  return stream;
+#else
+  const int fd = ::_open_osfhandle(f, _O_BINARY);
+  if (fd < 0) {
+    ::CloseHandle(reinterpret_cast<HANDLE>(f));
+    return nullptr;
+  }
+  std::FILE* stream = ::_fdopen(fd, "w+b");
+  if (stream == nullptr) ::_close(fd);
+  return stream;
 #endif
 }
 
