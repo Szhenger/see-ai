@@ -320,6 +320,39 @@ class RunnerRawTextTest(unittest.TestCase):
         self.assertIn(0, ids)    # the separator joins the documents
         self.assertIn(260, ids)  # and the turn ends stay inside them
 
+    def test_a_pair_with_no_response_is_dropped_on_both_sides(self):
+        # A prompt whose response is empty, or emptied by the sanitizer,
+        # has no target but its end marker: both sides drop it as
+        # degenerate, so the compiler's corpus is the clean corpus's, byte
+        # for byte, and the device's run on the raw text equals its run on
+        # that corpus.
+        gaps = os.path.join(self.dir, "chat_gaps.jsonl")
+        with open(self.chat) as f:
+            lines = f.readlines()
+        lines.insert(3, json.dumps({"prompt": "and the hen?",
+                                    "response": ""}) + "\n")
+        lines.append(json.dumps({"prompt": "and the ram?",
+                                 "response": "\u0001"}) + "\n")
+        with open(gaps, "w") as f:
+            f.writelines(lines)
+        self.assert_text_run_is_the_sds_run("chat_gaps", gaps,
+                                            self.inst_model)
+        pkg = os.path.join(self.dir, "chat_gaps")
+        man = self.manifest(pkg)
+        self.assertEqual(man["dropped_degenerate"], 2)
+        self.assertEqual(
+            [(d["index"], d["reason"]) for d in man["drops"]],
+            [(3, "degenerate: no response ids"),
+             (len(lines) - 1, "degenerate: no response ids")])
+        clean = os.path.join(self.dir, "chat_clean")
+        r = subprocess.run(
+            [COMPILER, "--source", self.inst_model, "--out", clean, "--data",
+             self.chat, "--data-batch", "16", "--steps", "30", "--no-embed"],
+            capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        self.assertEqual(sha256(os.path.join(pkg, "corpus.sds")),
+                         sha256(os.path.join(clean, "corpus.sds")))
+
     def test_raw_text_needs_a_plan_with_a_tokenizer(self):
         # A decoder exported without a tokenizer section compiles from an
         # SDS; its plan names no tokenizer, so raw text is refused by name.

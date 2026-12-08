@@ -318,8 +318,33 @@ TEST(Ingest, PromptResponseRecordsRenderChatMlAndMaskThePrompt) {
   EXPECT_EQ(rm->manifest.target_tokens, 5u);
   EXPECT_EQ(rm->manifest.straddling_windows, 1u);
 
-  // Refusals: a section without the markers; chat in one-document mode;
-  // a response that encodes to nothing is degenerate.
+  // A pair whose response has no id of its own is degenerate — empty, or
+  // emptied by the sanitizer (a lone control byte) — and is dropped by
+  // index and reason, its end marker never a target: the corpus is the
+  // one those records were never in. A whitespace response has an id.
+  std::vector<Document> some_degenerate = {
+      {"hi", "yo", true}, {"q", "", true}, {"w", "\x01", true}};
+  auto rd = Ingest(tok, 0x55, some_degenerate, o);
+  ASSERT_OK(rd);
+  EXPECT_EQ(rd->manifest.documents_kept, 1u);
+  EXPECT_EQ(rd->manifest.chat_documents, 1u);
+  EXPECT_EQ(rd->manifest.dropped_degenerate, 2u);
+  ASSERT_EQ(rd->manifest.drops.size(), 2u);
+  EXPECT_EQ(rd->manifest.drops[0].index, 1u);
+  EXPECT_EQ(rd->manifest.drops[0].reason, "degenerate: no response ids");
+  EXPECT_EQ(rd->manifest.drops[1].index, 2u);
+  EXPECT_EQ(rd->manifest.drops[1].reason, "degenerate: no response ids");
+  EXPECT_EQ(rd->manifest.tokens, m.tokens);
+  EXPECT_TRUE(rd->ids == r->ids);
+  EXPECT_TRUE(rd->mask == r->mask);
+  EXPECT_TRUE(rd->sds == r->sds);
+  std::vector<Document> blank_response = {{"hi", "yo", true}, {"q", " ", true}};
+  auto rb = Ingest(tok, 0x55, blank_response, o);
+  ASSERT_OK(rb);
+  EXPECT_EQ(rb->manifest.chat_documents, 2u);
+  EXPECT_EQ(rb->manifest.dropped_degenerate, 0u);
+
+  // Refusals: a section without the markers; chat in one-document mode.
   const ByteLevelBpe plain = Tokenizer();
   EXPECT_ERROR_CONTAINS(Ingest(plain, 0, docs, o),
                         "does not name as special tokens");
