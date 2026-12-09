@@ -589,7 +589,7 @@ TEST(NativeEmitter, TheRunnerStagesItsReportAndExitsFourOnAFailedOutput) {
   EXPECT_STR_CONTAINS(
       main_tu, "seeml::update_rt::OpenSidecarStream(report_path, &staged);");
   EXPECT_STR_CONTAINS(main_tu,
-                      "std::rename(staged.c_str(), report_path.c_str())");
+                      "seeml::platform::AtomicReplace(staged, report_path)");
   EXPECT_STR_CONTAINS(main_tu, "cannot write --loss-log");
   EXPECT_STR_CONTAINS(main_tu, "failed writing --loss-log");
   EXPECT_STR_CONTAINS(main_tu, "4 committed, but");

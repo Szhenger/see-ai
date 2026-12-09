@@ -1148,8 +1148,11 @@ struct ReportContext {
   // could be on the medium and its report not).
   const bool bad = std::ferror(f) != 0 || std::fflush(f) != 0 ||
                    !seeml::platform::SyncStream(f);
+  // The seam's replace, as the commit's is: the CRT rename cannot replace
+  // an existing file on Windows, where every report after a path's first
+  // would fail here.
   if (std::fclose(f) != 0 || bad ||
-      std::rename(staged.c_str(), report_path.c_str()) != 0) {
+      !seeml::platform::AtomicReplace(staged, report_path)) {
     std::fprintf(stderr, "seeml-update: failed writing --report '%s'\n",
                  report_path.c_str());
     std::remove(staged.c_str());
