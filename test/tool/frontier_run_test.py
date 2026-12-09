@@ -475,7 +475,9 @@ done
 case "$steps" in 2) clock=100.0;; 6) clock=104.0;; *) clock=102.0;; esac
 runtime='"runtime": {"measured_step_ms": '$clock'},'
 [ -e "$(dirname "$0")/no_clock" ] && runtime=
-echo "{$runtime \"validation_loss\": [2.0, 1.0]}" > "$report"
+loss='[2.0, 1.0]'
+[ -e "$(dirname "$0")/null_loss" ] && loss='[null, null]'
+echo "{$runtime \"validation_loss\": $loss}" > "$report"
 """
 
 
@@ -552,9 +554,36 @@ class SeemlRowTest(unittest.TestCase):
             ["torch", "--model-dir", "m", "--corpus", "c", "--report", "r",
              "--threads", "2"])
         self.assertEqual(fr.resolve_threads(torch_args.threads), 2)
-        os.environ["SEEML_THREADS"] = "many"
-        with self.assertRaises(SystemExit):
-            fr.resolve_threads(None)
+        # A count is a positive integer. The runner reads any other value
+        # as "every core" and torch refuses it, so a zero on the row would
+        # name a width neither system ran at: refused, flag or environment.
+        for env in ("many", "0", "-2"):
+            os.environ["SEEML_THREADS"] = env
+            with self.assertRaises(SystemExit) as refused:
+                fr.resolve_threads(None)
+            self.assertIn(f"SEEML_THREADS={env!r} is not a thread count",
+                          str(refused.exception))
+            self.assertEqual(fr.resolve_threads(2), 2)  # the flag still wins
+        for asked in (0, -2):
+            with self.assertRaises(SystemExit) as refused:
+                fr.resolve_threads(asked)
+            self.assertIn(f"--threads {asked} is not a thread count",
+                          str(refused.exception))
+
+    def test_a_null_loss_reaches_the_parity_check_not_a_traceback(self):
+        # The runner writes a non-finite loss as JSON null. The row's own
+        # summary line used to format it as a float and die after the row
+        # was written, so `matrix` saw a failed row and never reached the
+        # parity check that refuses the row by name.
+        with open(os.path.join(self.pkg, "null_loss"), "w"):
+            pass
+        row, said, _ = self.row()
+        self.assertEqual(row["val_loss"], [None, None])
+        self.assertIn("val not finite -> not finite", said)
+        problems = fr.parity_problems([row])
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("SeeML / cpu / f32: step-0 validation loss is None",
+                      problems[0])
 
     def test_the_step_is_the_runners_own_clock(self):
         # The runs report 100, 104 and 102 ms on their own clocks while

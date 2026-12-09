@@ -440,17 +440,25 @@ def host_info():
 def resolve_threads(asked):
     """A row's thread count (rule 6): an explicit --threads, else
     $SEEML_THREADS, else every core — the runner's own default, so the rows
-    of one environment run at one width."""
+    of one environment run at one width. A count is a positive integer:
+    the runner reads anything else as "every core" and torch refuses it,
+    so a zero would put one width on the row and run at another."""
     if asked is not None:
+        if asked < 1:
+            raise SystemExit(f"frontier_run: --threads {asked} is not a "
+                             "thread count")
         return asked
     env = os.environ.get("SEEML_THREADS")
     if not env:
         return os.cpu_count() or 1
     try:
-        return int(env)
+        threads = int(env)
     except ValueError:
+        threads = 0
+    if threads < 1:
         raise SystemExit(f"frontier_run: SEEML_THREADS={env!r} is not a "
                          "thread count")
+    return threads
 
 
 def row(system, backend, precision, **fields):
@@ -1087,9 +1095,14 @@ def cmd_seeml(args):
         energy=energy,
         runs=runs + ([quality] if quality else []))
     write_report(args.report, report)
+
+    def loss(v):
+        # The runner writes a non-finite loss as JSON null: the row carries
+        # it for the parity check to refuse by name, and this line says so.
+        return f"{v:.4f}" if isinstance(v, (int, float)) else "not finite"
     print(f"frontier_run seeml: {args.backend}: {report['step_ms']:.1f} ms/step, "
           f"{report['tokens_per_s']:.0f} tok/s"
-          + (f", val {r0['validation_loss'][0]:.4f} -> {r0['validation_loss'][1]:.4f}"
+          + (f", val {loss(r0['validation_loss'][0])} -> {loss(r0['validation_loss'][1])}"
              if r0.get("validation_loss") else "")
           + (f", {energy['j_per_token'] * 1000:.3f} mJ/token ({'+'.join(energy['scope'])}, whole-SoC)"
              if energy.get("j_per_token") else ""))
