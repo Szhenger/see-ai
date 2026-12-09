@@ -836,9 +836,16 @@ def refusal_reasons(cert):
                            "measured")
             continue
         observed = measurement(stat.get("observed_rel"))
-        tolerance = measurement(tolerances.get(
-            "relaxed_gemm_rel" if name == RELAXED_GEMM_SITE else "site_rel"))
-        if not observed <= tolerance:
+        key = "relaxed_gemm_rel" if name == RELAXED_GEMM_SITE else "site_rel"
+        tolerance = measurement(tolerances.get(key))
+        # A site whose own tolerance the document does not state as a
+        # number is refused, and by name. (check_observed would hold the
+        # relaxed GEMM site to site_rel in that case; `verify` reaches it
+        # only past this refusal.)
+        if math.isnan(tolerance):
+            reasons.append(f"{name}: the certificate states no usable "
+                           f"{key} tolerance to hold it to")
+        elif not observed <= tolerance:
             reasons.append(f"{name}: observed relative error "
                            f"{observed:.3e} exceeds {tolerance:.1e}")
     loss_tol = measurement(tolerances.get("loss_rel"))
@@ -1190,7 +1197,10 @@ def check_observed(cert, observed):
                 problems.append(f"{name} is not a certified site and must "
                                 "agree with the reference at the diff "
                                 "tolerance")
-    except (KeyError, TypeError, ValueError, AttributeError) as e:
+    except (KeyError, TypeError, ValueError, AttributeError,
+            OverflowError) as e:
+        # OverflowError: a count that is infinite (`"extents": Infinity`,
+        # which Python's reader accepts) has no integer value.
         problems.append(f"malformed observed report ({e!r})")
     return problems
 

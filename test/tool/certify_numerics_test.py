@@ -159,6 +159,18 @@ class CertificateTest(unittest.TestCase):
             evidence={"sites": {cn.RELAXED_GEMM_SITE: measured(1e-3),
                                 "layer_norm.fwd": measured(1e-3)}})
         self.assertEqual(cn.check_certificate(flagged, self.plan), [])
+        # A site is held to its own tolerance: the relaxed GEMM site with
+        # no relaxed_gemm_rel stated is refused by that name, inside the
+        # site tolerance or not (never as "exceeds nan").
+        unstated = edited(flagged, tolerances={
+            k: v for k, v in flagged["tolerances"].items()
+            if k != "relaxed_gemm_rel"}, evidence=dict(
+                flagged["evidence"],
+                sites={cn.RELAXED_GEMM_SITE: measured(1e-9)}))
+        problems = cn.check_certificate(unstated, self.plan)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(f"{cn.RELAXED_GEMM_SITE}: the certificate states no "
+                      "usable relaxed_gemm_rel tolerance", problems[0])
         good = granted(self.plan)
         free_run = good["evidence"]["free_run"]
 
@@ -260,6 +272,13 @@ class CertificateTest(unittest.TestCase):
             self.assertEqual(unmeasured, [
                 "attn.fwd: the observed run compared no output at this "
                 "certified site, so it measures nothing about it"])
+        # A count with no integer value (JSON's Infinity, which Python's
+        # reader accepts) is a malformed report, not a traceback.
+        endless = cn.check_observed(cert, report(opcodes={
+            "attn.fwd": {"extents": float("inf"), "worst_ratio": 0.4,
+                         "worst_rel": 4e-6}}))
+        self.assertEqual(len(endless), 1, endless)
+        self.assertIn("malformed observed report", endless[0])
         # F41: the relative error is read from the report, not rebuilt from
         # rtol (a lower bound); a NaN cannot pass, nor can a run compared at
         # a tolerance of zero.
