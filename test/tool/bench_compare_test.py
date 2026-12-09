@@ -592,6 +592,20 @@ class GateTest(unittest.TestCase):
             self.assertFalse(os.path.exists(gate.baseline))
             self.assertFalse(os.path.exists(gate.epoch))
 
+    def test_a_cell_without_a_rate_is_refused_by_name(self):
+        # No rows_per_s at all is no rate either: the same refusal, naming
+        # the file and the key, where a lookup's traceback named neither.
+        for cell in ({}, {"rows_per_s": None}, None):
+            gate = Gate(tempfile.mkdtemp(dir=self.tmp))
+            rep = report(1.0)
+            key = self.with_rate(rep, 1.0)
+            name = sorted(rep["fixtures"])[0]
+            cells = rep["fixtures"][name]["threads"]
+            cells[sorted(cells)[0]] = cell
+            self.assertEqual(gate.night(rep), 1, (cell, gate.log))
+            self.assertIn(f"{key}: None rows/s is not a rate", gate.log)
+            self.assertFalse(os.path.exists(gate.baseline))
+
     def test_a_new_key_with_a_non_rate_is_not_promoted(self):
         # A key only tonight's report holds is skipped by the comparison,
         # and the report is then the next baseline: its rate is held too.

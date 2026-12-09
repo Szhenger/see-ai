@@ -140,7 +140,10 @@ def tier_a(report, path):
     backend = report.get("backend", "cpu")
     for name, fx in report.get("fixtures", {}).items():
         for t, m in fx.get("threads", {}).items():
-            key, value = (name, t, backend), m["rows_per_s"]
+            # A cell that carries no rate at all is refused like one that
+            # carries a bad one, by name, not as a KeyError's traceback.
+            key = (name, t, backend)
+            value = m.get("rows_per_s") if isinstance(m, dict) else None
             if (isinstance(value, bool) or not isinstance(value, (int, float))
                     or not math.isfinite(value) or not value > 0):
                 raise GateError(f"{path}: {key_name(key)}: {value!r} rows/s "
