@@ -370,12 +370,29 @@ def metadata_violation(h, blob, relaxed_instructions, quantized_instructions=0):
     return None, m
 
 
+def header_enum_violation(h):
+    """VerifyPlanContract's rule after PlanHeaderViolation
+    (runtime/loader/contract.cc), in its order and words: the schedule and
+    optimizer words each name an enumerator (LrSchedule: 0 constant, 1
+    cosine with warmup; OptimizerKind: 0 SGD, 1 AdamW — source/plan/
+    config.h, literals here as the version gates are). The device refuses
+    any other word at load; `effective_lr` below would run it at a constant
+    rate, as the engine would have."""
+    if h.lr_schedule not in (0, 1):
+        return f"plan header lr_schedule {h.lr_schedule} is not a known schedule"
+    if h.optimizer_kind not in (0, 1):
+        return (f"plan header optimizer_kind {h.optimizer_kind} is not a "
+                "known optimizer")
+    return None
+
+
 class Plan:
     """A parsed .seeu blob: the header as attributes, the four instruction
     streams, and the byte sections. The device's load contract is checked
-    here (header_violation) because nothing downstream re-checks it — this
-    is a build-host tool, but it must neither index outside a file someone
-    handed it nor run a plan the device would refuse."""
+    here (header_violation, header_enum_violation) because nothing
+    downstream re-checks it — this is a build-host tool, but it must
+    neither index outside a file someone handed it nor run a plan the
+    device would refuse."""
 
     def __init__(self, blob, path="<memory>"):
         self.path, self.blob = path, blob
@@ -388,7 +405,7 @@ class Plan:
         if not SEEU_OLDEST <= self.version <= SEEU_NEWEST:
             raise PlanError(f"{path}: plan version {self.version} is outside "
                             f"[{SEEU_OLDEST}, {SEEU_NEWEST}]")
-        why = header_violation(self, len(blob))
+        why = header_violation(self, len(blob)) or header_enum_violation(self)
         if why:
             raise PlanError(f"{path}: {why}")
         self.sections = {}
@@ -477,6 +494,19 @@ class Plan:
                         bits_f32(ins.src[3]))):
                     raise PlanError(f"{where}: the accumulating GEMM's "
                                     "alpha must be a finite float")
+                # The standalone scale's alpha (in[2]) and the fill's value
+                # (in[1]), held the same way — the validator's rule of
+                # 2026-12-08: one multiplies every element, the other is
+                # stored into every element. Zero is a value; a word nobody
+                # set (the null ref) is not.
+                if op == 9 and (ins.src[2] >> 32 != 0 or not math.isfinite(
+                        bits_f32(ins.src[2]))):
+                    raise PlanError(f"{where}: the scale alpha must be a "
+                                    "finite float")
+                if op == 19 and (ins.src[1] >> 32 != 0 or not math.isfinite(
+                        bits_f32(ins.src[1]))):
+                    raise PlanError(f"{where}: the fill value must be a "
+                                    "finite float")
                 # The rotary base (rope fwd / bwd out[2], the table's
                 # out[1]): finite and above 1, the high word zero, as the
                 # validator holds it — the interpreter takes its log.

@@ -202,7 +202,21 @@ class ReaderTest(unittest.TestCase):
              "plan header val_frac is not a finite value in its range"),
             (good, dict(split_seed=5),
              "plan carries split fields without the split flag"),
-            (good, dict(data_flags=2), "plan pins a corpus without its hash"))
+            (good, dict(data_flags=2), "plan pins a corpus without its hash"),
+            # VerifyPlanContract's own rule, after PlanHeaderViolation's: the
+            # schedule and optimizer words each name an enumerator. An
+            # unknown schedule would otherwise train at a constant rate.
+            (good, dict(lr_schedule=2),
+             "plan header lr_schedule 2 is not a known schedule"),
+            (good, dict(lr_schedule=0xFFFFFFFF),
+             "plan header lr_schedule 4294967295 is not a known schedule"),
+            (good, dict(optimizer_kind=2),
+             "plan header optimizer_kind 2 is not a known optimizer"),
+            # Both broken: the header rules come first, then the schedule.
+            (good, dict(lr=0.0, lr_schedule=2),
+             "plan header lr is not a finite value in its range"),
+            (good, dict(lr_schedule=2, optimizer_kind=2),
+             "plan header lr_schedule 2 is not a known schedule"))
         for base, fields, message in cases:
             with self.subTest(**{k: repr(v) for k, v in fields.items()}):
                 with self.assertRaisesRegex(fx.PlanError, re.escape(message)):
@@ -213,6 +227,9 @@ class ReaderTest(unittest.TestCase):
         # than the persistent segment (the engine copies it over zeros).
         fx.Plan(with_header(good, rodata_size=0, rodata_offset=rodata + 4))
         fx.Plan(with_header(good, label_kind=0, label_ref=r | 3))
+        for known in (0, 1):  # every enumerator of either word
+            fx.Plan(with_header(good, lr_schedule=known))
+            fx.Plan(with_header(good, optimizer_kind=known))
         self.assertNotEqual(rodata % fx.formats.RODATA_ALIGNMENT, 0)
         short = fx.Plan(with_header(assemble(64, persistent=b"\7" * 8),
                                     persistent_size=16))
@@ -253,6 +270,23 @@ class ReaderTest(unittest.TestCase):
         for alpha in (bits(nan), bits(float("inf")), bits(2.0) | 1 << 32):
             with self.assertRaisesRegex(fx.PlanError, "accumulating GEMM"):
                 plan(acc(alpha))
+
+        # The standalone scale's alpha (in[2]) and the fill's value (in[1]):
+        # finite, the high word zero; zero is a value, the null ref is not.
+        def scale(alpha):
+            return (9, 0, (0, 16, alpha, N), (4, 0, 0))
+
+        def fill(value):
+            return (19, 0, (0, value, N, N), (4, 0, 0))
+        for ok in (bits(2.0), bits(-0.5), bits(0.0), bits(0.0) | 1 << 31):
+            plan(scale(ok))
+            plan(fill(ok))
+        for bad in (bits(nan), bits(float("inf")), bits(float("-inf")),
+                    bits(2.0) | 1 << 40, N):
+            with self.assertRaisesRegex(fx.PlanError, "scale alpha"):
+                plan(scale(bad))
+            with self.assertRaisesRegex(fx.PlanError, "fill value"):
+                plan(fill(bad))
 
         # The rotary base: the rope forward and backward carry it in
         # out[2], the angle table in out[1].
