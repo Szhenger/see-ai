@@ -630,6 +630,22 @@ class SeemlRowTest(unittest.TestCase):
         self.assertIn("WARNING the steps-regression slope is not positive",
                       said)
 
+    def test_a_run_with_no_slope_is_refused_before_anything_runs(self):
+        # No repeat, or one step count for both ends, leaves the slope
+        # nothing to be taken from: a usage refusal, where the median of no
+        # slopes (or a division by zero steps) was a traceback after the
+        # runs had been paid for.
+        base = ["seeml", "--package", self.pkg, "--model", "m.smf", "--data",
+                self.data, "--report", os.path.join(self.dir, "row.json")]
+        for extra in (["--repeats", "0"], ["--lo", "6", "--hi", "6"]):
+            with self.subTest(extra=extra):
+                with self.assertRaises(SystemExit) as refused:
+                    fr.main(base + extra)
+                self.assertIn("gives no steps-regression slope",
+                              str(refused.exception))
+                self.assertFalse(os.path.exists(
+                    os.path.join(self.pkg, "threads.log")))  # nothing ran
+
     def test_the_clocks_agreement_with_the_slope(self):
         self.assertEqual(fr.runner_step_ms([
             {"report": {"runtime": {"measured_step_ms": 228.0}}},

@@ -976,6 +976,12 @@ def cmd_seeml(args):
     binary = os.path.join(args.package, "model_update")
     if not os.access(binary, os.X_OK):
         raise SystemExit(f"frontier_run: no model_update in {args.package} (pack_update.py --build first)")
+    # The slope needs a lo / hi pair, of two step counts: refused here,
+    # before any run, not as a traceback after the quality run.
+    if args.repeats < 1 or args.lo == args.hi:
+        raise SystemExit(f"frontier_run: --repeats {args.repeats} --lo {args.lo} "
+                         f"--hi {args.hi} gives no steps-regression slope "
+                         "(at least one repeat, of two different step counts)")
     out_dir = os.path.dirname(os.path.abspath(args.report)) or "."
     threads = resolve_threads(args.threads)
     env = {"SEEML_THREADS": str(threads)}
