@@ -282,8 +282,15 @@ std::expected<DurableFileEdit, std::string> DurableFileEdit::Begin(
                                    "cannot open '" + source + "'");
   // A commit killed mid-copy leaves a model-sized sidecar; the next commit
   // to the same destination collects it. A source named like one is the
-  // file being read, and stays.
-  if (!source.starts_with(dest + ".tmp.")) (void)CollectDeadSidecars(dest);
+  // file being read, and stays — decided on the file names alone, so that
+  // no other spelling of the directory ("./", a relative path, a link)
+  // makes the source one of the files collected.
+  const auto name_of = [](const std::string& path) {
+    const size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+  };
+  if (!name_of(source).starts_with(name_of(dest) + ".tmp."))
+    (void)CollectDeadSidecars(dest);
   // tmp_ is named only once the sidecar is this edit's own creation: the
   // destructor removes tmp_, and must never remove a file it found.
   edit.f_ = OpenSidecarStream(dest, &edit.tmp_);

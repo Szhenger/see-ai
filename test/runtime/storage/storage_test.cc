@@ -313,7 +313,6 @@ TEST(DurableIo, ASidecarNameAlreadyTakenIsLeftAloneAndTheNextOneUsed) {
   ASSERT_OK_AND_ASSIGN(auto committed, ReadFileBytes(dst));
   EXPECT_TRUE(committed == patched);
 }
-#endif
 
 TEST(DurableIo, AnEditCollectsADeadCommitsSidecarButNeverItsSource) {
   ScopedTempDir dir;
@@ -324,7 +323,8 @@ TEST(DurableIo, AnEditCollectsADeadCommitsSidecarButNeverItsSource) {
   ASSERT_EQ(::waitpid(dead, &status, 0), dead);  // reaped: no such process
   const std::string src = dir.File("src.smf");
   const std::string dst = dir.File("o.smf");
-  const std::string orphan = dst + ".tmp." + std::to_string(dead) + ".0";
+  const std::string name = "o.smf.tmp." + std::to_string(dead) + ".0";
+  const std::string orphan = dir.File(name);
   const std::vector<uint8_t> bytes(4096, 7);
   ASSERT_OK(WriteFileDurable(src, bytes.data(), bytes.size()));
   ASSERT_OK(WriteFileDurable(orphan, bytes.data(), bytes.size()));
@@ -338,7 +338,15 @@ TEST(DurableIo, AnEditCollectsADeadCommitsSidecarButNeverItsSource) {
   ASSERT_OK(EditFirstByte(orphan, dst, /*commit=*/true));
   ASSERT_OK_AND_ASSIGN(auto kept, ReadFileBytes(orphan));
   EXPECT_TRUE(kept == bytes);
+
+  // Under another spelling of its path too: the source is the file, not
+  // the string that names it.
+  const std::string respelled = dir.path().string() + "/./" + name;
+  ASSERT_OK(EditFirstByte(respelled, dst, /*commit=*/true));
+  ASSERT_OK_AND_ASSIGN(auto still, ReadFileBytes(orphan));
+  EXPECT_TRUE(still == bytes);
 }
+#endif
 
 TEST(DurableIo, DurableFileEditLeavesAStaleSidecarNameAsItWas) {
   ScopedTempDir dir;

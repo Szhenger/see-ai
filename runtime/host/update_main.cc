@@ -1022,7 +1022,11 @@ struct ReportContext {
   bool outputs_ok = true;
   if (report_path.empty()) return outputs_ok;
   // Staged and renamed into place, every write checked: a truncated
-  // report under the real name is worse than none (CR4 #145 F66).
+  // report under the real name is worse than none (CR4 #145 F66). The
+  // sidecar's name is this run's own, so one a killed run left is never
+  // written over: it is collected here, at the next report to the path,
+  // as a checkpoint's and the commit's are — only a dead writer's.
+  (void)seeml::update_rt::CollectDeadSidecars(report_path);
   std::string staged;
   std::FILE* f = seeml::update_rt::OpenSidecarStream(report_path, &staged);
   if (!f) {

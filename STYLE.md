@@ -169,9 +169,9 @@ too; its command-line errors are right, its run-time failures are not yet 1.
   (`source/platform/durable.h`: `CreateForWrite`, or `OpenStreamForWrite`
   for a stdio stream) states the mode — 0644, narrowed by the umask —
   and `test/tool/file_mode_test.py` holds the tree to having no creating
-  `fopen`. Not yet uniform: seven `std::ofstream` sites (the emitter's
-  package files, `SaveSds`, the staged corpus and `--dump-sir`) create files the way `fopen` did; new code
-  uses the seam.
+  `fopen`. Not yet uniform: six `std::ofstream` sites (the emitter's three
+  package files, `SaveSds`, the staged corpus and `--dump-sir`) create
+  files the way `fopen` did; new code uses the seam.
 - `source/` is what both halves share and neither owns: the compiler and
   the runtime include it, and the runtime never includes the compiler.
   The compiler includes the runtime in three places, each to run the
