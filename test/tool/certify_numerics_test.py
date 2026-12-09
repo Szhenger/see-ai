@@ -133,6 +133,32 @@ class CertificateTest(unittest.TestCase):
         self.assertEqual(cn.check_certificate(flipped, self.plan), [
             "the certificate says granted and its own evidence does not: "
             "attn.fwd: observed relative error 1.000e-03 exceeds 1.0e-05"])
+        # ... nor with the failing site struck from the contract's list as
+        # well: P3's family enforces every site it measured, so the list
+        # cannot narrow what the evidence is held to.
+        two = certificate(self.plan, contract={
+            "family": cn.FAMILY, "model_lanes": 8,
+            "unit_roundoff": cn.UNIT_ROUNDOFF,
+            "sites": ["attn.fwd", "layer_norm.fwd"]},
+            evidence={"sites": {"attn.fwd": measured(),
+                                "layer_norm.fwd": measured(1e-3)}})
+        self.assertEqual(two["verdict"], "refused")
+        struck = edited(two, verdict="granted", reasons=[],
+                        contract=dict(two["contract"], sites=["attn.fwd"]))
+        self.assertEqual(cn.check_certificate(struck, self.plan), [
+            "the certificate says granted and its own evidence does not: "
+            "layer_norm.fwd: observed relative error 1.000e-03 exceeds "
+            "1.0e-05"])
+        # The flagged family measures sites it does not enforce (evidence
+        # only: no instruction runs them relaxed); those stay out.
+        flagged = granted(self.plan, contract={
+            "family": cn.FLAGGED_FAMILY, "model_lanes": 8,
+            "unit_roundoff": cn.UNIT_ROUNDOFF,
+            "sites": [cn.RELAXED_GEMM_SITE]},
+            tolerances=dict(cn.FAMILY_DEFAULTS[cn.FLAGGED_FAMILY]),
+            evidence={"sites": {cn.RELAXED_GEMM_SITE: measured(1e-3),
+                                "layer_norm.fwd": measured(1e-3)}})
+        self.assertEqual(cn.check_certificate(flagged, self.plan), [])
         good = granted(self.plan)
         free_run = good["evidence"]["free_run"]
 

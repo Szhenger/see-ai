@@ -820,7 +820,14 @@ def refusal_reasons(cert):
     reasons = []
     if not sites:
         reasons.append("the plan has no reduction site to relax")
-    enforced = contract["sites"]
+    enforced = list(contract["sites"])
+    # P3's family enforces every site it measured (`certify`: the sorted
+    # evidence), so there a measurement the contract's list leaves out is
+    # held all the same — a refusal with its failing site struck from the
+    # list is still one. The flagged family enforces the plan's relaxed
+    # sites, which `uncovered_sites` holds the list to.
+    if contract.get("family") == FAMILY:
+        enforced += sorted(set(sites) - set(enforced))
     for name in enforced:
         stat = sites.get(name)
         if not (isinstance(stat, dict) and
