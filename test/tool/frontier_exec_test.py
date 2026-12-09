@@ -1381,6 +1381,36 @@ class DifferentialSuite(unittest.TestCase):
                   for line in report["failures"]}
         self.assertEqual(blamed, {fx.OPCODES[55]})
 
+    def test_a_tail_operand_in_the_source_model_is_weighted(self):
+        """The loader's closing rule for the eval tail (ScanEvalTail): the
+        engine reads a tail's operands through the arena and rodata alone,
+        so a loss with an operand in the source model is weighted. This
+        interpreter could read it — and would then score another set than
+        the device — so it names the tail as the loader does."""
+        for name, kind in (("mlp_xent_adamw", "xent"),
+                           ("dec_masked", "xent_masked"),
+                           ("mlp_mse_sgd", "mse")):
+            with self.subTest(plan=name):
+                plan = fx.Plan.load(self.plans[name][0])
+                ex = fx.Executor(plan, fx.NumpyBackend("float64"))
+                tail = ex._eval_tail()
+                self.assertEqual(tail[0], kind)
+                if kind != "mse":
+                    self.assertIsNotNone(tail[4])  # the logits are named
+                program = plan.sections["eval"]
+                at = max(i for i, ins in enumerate(program)
+                         if ins.opcode in (11, 13, 51))
+                loss = program[at]
+                for slot in (0, 1):  # logits / labels, or pred / target
+                    src = list(loss.src)
+                    src[slot] = fx.SOURCE_BIT | 64
+                    program[at] = fx.Instruction(loss.opcode, loss.flags,
+                                                 tuple(src), loss.out,
+                                                 loss.imm)
+                    self.assertEqual(ex._eval_tail(), ("weighted",))
+                program[at] = loss
+                self.assertEqual(ex._eval_tail(), tail)
+
     def test_float32_backends_agree_too(self):
         for backend in ("numpy32", "torch", "mlx"):
             try:
@@ -1446,7 +1476,10 @@ class DifferentialSuite(unittest.TestCase):
         base = ["--plan", plan, "--section", "merge", "--arena-in", arena]
         self.assertEqual(probe(*base, "--arena-out", out)[0], 0)
         self.assertTrue(os.path.isfile(out))
-        self.assertFalse(os.path.exists(out + ".tmp"))  # staged, then renamed
+        # Staged, then renamed: the sidecar (arena.out.tmp.<pid>.<n>) is
+        # gone, whatever name it was given.
+        self.assertEqual([name for name in os.listdir(work)
+                          if name.startswith("arena.out.")], [])
         done = subprocess.run([PROBE, *base, "--arena-out", out, "--profile",
                                "2"], stdout=subprocess.PIPE, text=True,
                               stderr=subprocess.DEVNULL, check=True)

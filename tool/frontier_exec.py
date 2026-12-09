@@ -2550,22 +2550,33 @@ class Executor:
         named as the loader names them (ScanEvalTail): only when the
         softmax is the program's last instruction, so nothing after it can
         have written over them — otherwise None, and a row below the
-        probability floor keeps the floor."""
+        probability floor keeps the floor. And as the loader closes: the
+        engine reads a tail's operands through the arena and rodata alone,
+        so a loss with an operand in the source model (which the eval
+        program may read, v17) is weighted — this interpreter could read
+        it, and would then score a set the device does not."""
         p = self.plan
         last = p.sections["eval"][-1] if p.sections["eval"] else None
+
+        def named(*tail):
+            refs = tail[1:3] + tail[4:5]  # a, b and, for a softmax, logits
+            if any(ref is not None and is_source_ref(ref) for ref in refs):
+                return ("weighted",)
+            return tail
         for ins in p.sections["eval"]:
             logits_ref = ins.src[0] if ins is last else None
             if ins.opcode == 11 and ins.src[2] == p.loss_ref and \
                     ins.out[0] == p.batch:
-                return ("xent", ins.src[3], ins.src[1], ins.out[1],
-                        logits_ref)
+                return named("xent", ins.src[3], ins.src[1], ins.out[1],
+                             logits_ref)
             if ins.opcode == 51 and ins.src[2] == p.loss_ref and \
                     ins.out[0] == p.batch:
-                return ("xent_masked", ins.src[3], ins.src[1], ins.out[1],
-                        logits_ref)
+                return named("xent_masked", ins.src[3], ins.src[1],
+                             ins.out[1], logits_ref)
             if ins.opcode == 13 and ins.src[2] == p.loss_ref and \
                     p.batch and ins.out[0] % p.batch == 0:
-                return ("mse", ins.src[0], ins.src[1], ins.out[0] // p.batch)
+                return named("mse", ins.src[0], ins.src[1],
+                             ins.out[0] // p.batch)
         return ("weighted",)
 
     def _real_row_loss(self, tail, real):
