@@ -68,7 +68,10 @@ struct StepParams {
 /// would have written is written. The CPU refuses at Execute; the Metal
 /// backend's clip kernels raise a flag the parameter-writing kernels honor,
 /// and Flush reports it. One string, so a twin test can hold the two
-/// backends to the same words.
+/// backends to the same words. The norms are not one number: the CPU sums
+/// the squares in double, the Metal kernels in f32, so a finite norm above
+/// sqrt(FLT_MAX), about 1.8e19, overflows on Metal and is refused there
+/// where the CPU clips it.
 inline constexpr const char* kNonFiniteNormRefusal =
     "gradient norm is not finite — the step was refused with this tensor's "
     "parameters and optimizer state untouched; the run ends here and "

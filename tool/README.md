@@ -123,7 +123,11 @@ elsewhere; F6 #134), and `matrix` runs a plan of rows strictly serially and then
 applies the parity checks — the same records by hash, the same tokens per
 step, the adapter parameter count every row must show (a wrong rank is
 refused by name), and the step-0 validation loss the f32 / bf16 rows must
-share. Its module docstring is the list of parity rules, each one a
+share (a NaN there is a refusal naming the row; a `--skip-eval` row is a
+throughput row, excluded with a NOTE). A SeeAI row's `step_ms` is the
+median of the runner's own step clocks, with the steps-regression slope
+beside it as `step_ms_slope`; the torch and SeeAI rows take `--threads`,
+else `$SEEML_THREADS`, else every core. Its module docstring is the list of parity rules, each one a
 comparison that was silently wrong until 2026-09-22 (the tied head SeeAI
 adapts, mlx's uncorrected AdamW, an F32-stored checkpoint loaded as
 "bf16", MLX's TF32-class default matmul, `evaluate`'s dropped tail).
@@ -166,9 +170,11 @@ plan (P3): *no certificate, no relaxed plan*. It trains the plan twice
 through the frontier executor on the plan's own operands (its frozen
 weights, the real corpus, the adapters as they move) — once with every
 reduction exact, once with every reduction inside a float64-reducing opcode
-(norms, losses, softmaxes, attention scores, the clip norm) recomputed in
+(norms, losses, softmaxes, attention scores, the clip norms — every opcode
+is classified as such a site or named as not one) recomputed in
 float32 over W strided lanes — and records the worst per-site output error
-on identical inputs, the rounding bound that holds for *any* summation
+on identical inputs (a non-finite error is recorded as it is, and
+refuses), the rounding bound that holds for *any* summation
 order of those operands (so the certificate survives whatever schedule a
 kernel author picks), and the free-run loss and validation deviation with
 the update gate's verdict under both contracts. It grants or refuses
@@ -177,13 +183,18 @@ zero, since a tolerance of zero certifies nothing), binds the result
 to the plan and corpus by SHA-256 — and to the source model, given
 `--source` — and `verify` holds a measured run (a `frontier_exec.py
 diff` report, which must name the same plan bytes, agree with its
-reference outside the certified sites and carry each opcode's relative
-error itself — and, for a certificate that covers `gemm.relaxed`, must
-have run at least one relaxed GEMM on a relaxed kernel in its C++ arm
-with the reference arm exact: `cpp_relaxed_executed`, from the probe's
-trace; an exact-vs-exact diff vouches for nothing, F42) to the certified
+reference outside the certified sites, have compared an output at every
+certified site and carry its relative error itself — and, for a
+certificate that covers `gemm.relaxed`, must have run at least one
+relaxed GEMM on a relaxed kernel in its C++ arm with the reference arm
+exact: `cpp_relaxed_executed`, from the probe's trace; an exact-vs-exact
+diff vouches for nothing, F42) to the certified
 tolerances; `verify --source` refuses another model file. The certificate carries the worst relative error
 per site and per opcode within a site.
+`verify` and `pack_update.py` re-derive the verdict from the evidence the
+certificate records, by the rule `certify` grants under, so a document
+that says granted over measurements that refuse, or over none, is refused
+(the certificate is unkeyed: a check against accident, not forgery).
 `pack_update.py` refuses to package a plan beside a certificate that does
 not vouch for it, so a recompile voids a certificate loudly. Since plan
 v18 the certifier also prices the `gemm.relaxed` site — the frozen-weight

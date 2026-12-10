@@ -61,13 +61,18 @@ struct SplitRequest {
 /// `rows_per_step` is the compiled batch times the accumulation (rows:
 /// tokens for a token model), and `steps` the default step budget, for the
 /// epochs the plan covers. `labels` is what the plan stages (LabelsOf).
+/// `teacher` is the topology of the teacher the plan runs, or null: its
+/// embedding tables gather from the same token ids, so a token id is held
+/// below the narrowest table of either model (and the head), the bound the
+/// device applies.
 /// With a `split` in (0, 1) over at least two records, the held-out
 /// records are drawn here, where the records are in hand, and the facts
 /// carry them and the held-out twins (#222); the driver refuses the rest.
 std::expected<CorpusIngress, std::string> IngestCorpus(
     const std::string& path, const SmfModel& model,
-    const sema::Topology& topology, PlanLabels labels, uint64_t rows_per_step,
-    uint64_t steps, SplitRequest split);
+    const sema::Topology& topology, const sema::Topology* teacher,
+    PlanLabels labels, uint64_t rows_per_step, uint64_t steps,
+    SplitRequest split);
 
 }  // namespace seeml::update::tokenization
 

@@ -51,6 +51,16 @@ struct DurableWriteStats {
 
 [[nodiscard]] std::expected<void, std::string> WriteFileDurable(
     const std::string& path, const uint8_t* data, size_t size);
+/// Creates a sidecar of `path` — the file a writer fills and then renames
+/// over `path` — as a binary read/write stream, and names it in `*sidecar`.
+/// The name is unique to this call (`<path>.tmp.<pid>.<n>`) and the file is
+/// created, never opened: nothing that already exists is truncated,
+/// followed (a symlink) or shared, so the caller may remove `*sidecar` on
+/// failure knowing it is its own. nullptr when none can be created. Every
+/// staged write in the runtime starts here or in WriteFileDurable, which
+/// creates its sidecar the same way.
+[[nodiscard]] std::FILE* OpenSidecarStream(const std::string& path,
+                                           std::string* sidecar);
 /// Removes the sidecars of `path` that dead writers left behind (CR4 #221):
 /// every `<path>.tmp.<pid>.<n>` whose process the OS says no longer exists.
 /// A kill between the sidecar's creation and its rename leaves one, a full
@@ -101,12 +111,14 @@ class CommitLock {
 };
 
 /// Copy-on-write durable editor for ranged patches. Begin() streams
-/// `source` into a sidecar of `dest` in bounded chunks; ReadAt/WriteAt
-/// read-modify-write byte ranges of the sidecar; Commit() fsyncs it and
-/// atomically renames it over `dest` (plus best-effort directory fsync).
-/// Destruction without Commit() removes the sidecar — the destination is
-/// either its old self or the fully patched file, never a mixture, and at
-/// no point is the whole file resident in memory.
+/// `source` into a sidecar of `dest` (OpenSidecarStream's: a new file of
+/// its own, whatever else sits beside `dest`) in bounded chunks;
+/// ReadAt/WriteAt read-modify-write byte ranges of the sidecar; Commit()
+/// fsyncs it and atomically renames it over `dest` (plus best-effort
+/// directory fsync). Destruction without Commit() removes the sidecar and
+/// nothing else — the destination is either its old self or the fully
+/// patched file, never a mixture, `source` is only ever read (it may be
+/// `dest` itself), and at no point is the whole file resident in memory.
 class DurableFileEdit {
  public:
   [[nodiscard]] static std::expected<DurableFileEdit, std::string> Begin(

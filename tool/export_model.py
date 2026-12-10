@@ -1230,8 +1230,13 @@ def export_text_corpus(model_dir: str, text_path: str, out_path: str,
         tokenizer_hash = content_hash.content_hash64(tokenizer_section)
     with open(text_path, encoding="utf-8") as f:
         text = f.read()
-    ids = np.asarray(Tokenizer.from_file(tok_path).encode(text).ids,
-                     dtype=np.int64)
+    reference = Tokenizer.from_file(tok_path)
+    # The corpus is the whole text. The section builder refuses a stored
+    # truncation or padding; without the section (--no-tokenizer) nothing
+    # has, so the reference encodes with both off.
+    reference.no_truncation()
+    reference.no_padding()
+    ids = np.asarray(reference.encode(text).ids, dtype=np.int64)
     if ids.size and (ids.min() < 0 or ids.max() >= vocab):
         raise ValueError("tokenizer produced ids outside the model's vocab")
     rec = seq_len + 1

@@ -27,6 +27,7 @@
 #include "runtime/storage/checkpoint_format.h"
 #include "runtime/storage/durable_io.h"
 #include "runtime/dispatcher/update_engine.h"
+#include "runtime/loader/plan_loader.h"
 #include "runtime/profiler/energy_meter.h"
 #include "runtime/profiler/runtime_screen.h"
 #include "source/statistics/screens.h"
@@ -1586,6 +1587,126 @@ TEST(UpdateEngineEval, ARealRowBelowTheProbabilityFloorKeepsItsOwnLoss) {
     ASSERT_OK_AND_ASSIGN(float got, engine.Evaluate(five));
     EXPECT_NEAR(got, sum / n, 1e-5 * (1.0 + std::fabs(sum / n)));
   }
+}
+
+/// `plan` with operand `in[slot]` of its eval program's `opcode`
+/// instruction re-pointed at `ref`, bound to a source model of hash
+/// `source_hash`, and resealed: the loader's own rules decide it.
+std::vector<uint8_t> WithEvalOperand(std::vector<uint8_t> plan, OpCode opcode,
+                                     size_t slot, uint64_t ref,
+                                     uint64_t source_hash) {
+  PlanHeader h = HeaderOf(plan);
+  for (uint64_t i = 0; i < h.eval_instr_count; ++i) {
+    uint8_t* at =
+        plan.data() + h.eval_instr_offset + i * sizeof(UpdateInstruction);
+    UpdateInstruction ins;
+    std::memcpy(&ins, at, sizeof(ins));
+    if (ins.opcode != static_cast<uint16_t>(opcode)) continue;
+    ins.in[slot] = ref;
+    std::memcpy(at, &ins, sizeof(ins));
+  }
+  h.source_model_hash = source_hash;
+  PutHeader(plan, h);
+  return plan;
+}
+
+TEST(UpdateEngineEval, ATailOperandInTheSourceModelIsNotReadByTheEngine) {
+  // The eval program may read the source model (v17), and the kernels
+  // resolve such a ref against the bound file. The engine's per-row tail
+  // reads its operands through the arena and rodata alone, so a loss whose
+  // operand is a source ref must not be named a tail: its final batch is
+  // weighted, from the loss slot the kernel wrote.
+  using seeml::update_rt::DecodePlan;
+  using seeml::update_rt::EvalTail;
+  const uint64_t classes = 3;
+  const uint64_t off = 64;  // of the logits in the source file
+  std::vector<uint8_t> source(off + kBatch * classes * sizeof(float));
+  // Every row's logits are [300, 0, 0]: label 1 costs 300 exactly, in the
+  // kernel's mean and in any weighting of it.
+  for (uint64_t r = 0; r < kBatch; ++r) {
+    const float top = 300.0f;
+    std::memcpy(source.data() + off + r * classes * sizeof(float), &top,
+                sizeof(top));
+  }
+  const uint64_t source_hash = ContentHash64(source.data(), source.size());
+
+  UpdateConfig config = BaseConfig(kBatch);
+  SmfModel model = MakeMlp(kInDim, 10, classes, 1);
+  ASSERT_OK_AND_ASSIGN(CompiledUpdate xent,
+                       UpdateCompiler(config).Compile(model));
+  ASSERT_OK_AND_ASSIGN(auto plain,
+                       DecodePlan(xent.plan.data(), xent.plan.size()));
+  ASSERT_EQ(plain.eval_tail.kind, EvalTail::kXent);
+  ASSERT_NE(plain.eval_tail.logits, kNullRef);
+  const std::vector<uint8_t> crafted = WithEvalOperand(
+      xent.plan, OpCode::kSoftmaxXEntFwd, 0, MakeSourceRef(off), source_hash);
+  ASSERT_OK_AND_ASSIGN(auto decoded,
+                       DecodePlan(crafted.data(), crafted.size()));
+  ASSERT_EQ(decoded.source_required, source.size());
+  ASSERT_EQ(decoded.eval_tail.kind, EvalTail::kWeighted);
+
+  // End to end over a set that is not whole batches — the pass that
+  // consults the tail: the loss is the kernel's, read from the loss slot.
+  ScopedTempDir tmp;
+  const std::string path = tmp.File("source.bin");
+  std::ofstream(path, std::ios::binary)
+      .write(reinterpret_cast<const char*>(source.data()),
+             static_cast<std::streamsize>(source.size()));
+  UpdateEngine engine;
+  ASSERT_OK(engine.LoadFromMemory(crafted.data(), crafted.size()));
+  ASSERT_OK(engine.BindSourceModel(path));
+  const uint64_t n = kBatch + 2;
+  std::vector<uint8_t> labels(n * sizeof(int32_t));
+  for (uint64_t i = 0; i < n; ++i) {
+    const int32_t one = 1;
+    std::memcpy(labels.data() + i * sizeof(one), &one, sizeof(one));
+  }
+  ASSERT_OK_AND_ASSIGN(Dataset ragged,
+                       Dataset::FromMemory(std::vector<float>(n * kInDim, 0.5f),
+                                           std::move(labels), n, kInDim, 1, 0));
+  ASSERT_OK_AND_ASSIGN(float loss, engine.Evaluate(ragged));
+  EXPECT_EQ(loss, 300.0f);
+
+  // The MSE tail reads its prediction and its target: either in the source
+  // model leaves the tail unnamed.
+  config.loss = LossKind::kMse;
+  ASSERT_OK_AND_ASSIGN(CompiledUpdate mse,
+                       UpdateCompiler(config).Compile(model));
+  ASSERT_OK_AND_ASSIGN(auto plain_mse,
+                       DecodePlan(mse.plan.data(), mse.plan.size()));
+  ASSERT_EQ(plain_mse.eval_tail.kind, EvalTail::kMse);
+  for (const size_t slot : {size_t{0}, size_t{1}}) {
+    const std::vector<uint8_t> crafted_mse = WithEvalOperand(
+        mse.plan, OpCode::kMseFwd, slot, MakeSourceRef(off), source_hash);
+    ASSERT_OK_AND_ASSIGN(auto decoded_mse,
+                         DecodePlan(crafted_mse.data(), crafted_mse.size()));
+    EXPECT_EQ(decoded_mse.eval_tail.kind, EvalTail::kWeighted);
+  }
+}
+
+TEST(UpdateEngineEval, AnAdapterOnlyPlanKeepsItsExactTail) {
+  // An adapter-only plan (v21) reads its frozen weights from the source
+  // model in every program; the loss's own operands are values the eval
+  // program computes, in the arena, so its tail is the exact one.
+  using seeml::update_rt::DecodePlan;
+  using seeml::update_rt::EvalTail;
+  const int64_t batch = 16;
+  ScopedTempDir tmp;
+  const std::string path = tmp.File("model.smf");
+  SmfModel model = seeml::testing::MakeTinyTokenDecoder(16, 8, 2, 4, 16, 41);
+  ASSERT_OK(SaveSmf(path, model));
+  ASSERT_OK_AND_ASSIGN(SmfModel saved, LoadSmf(path));
+  UpdateConfig config = BaseConfig(batch);
+  config.adapter_only = true;
+  ASSERT_OK_AND_ASSIGN(CompiledUpdate compiled,
+                       UpdateCompiler(config).Compile(saved));
+  ASSERT_OK_AND_ASSIGN(auto decoded,
+                       DecodePlan(compiled.plan.data(), compiled.plan.size()));
+  EXPECT_GT(decoded.source_required, 0u);
+  EXPECT_NE(decoded.eval_tail.kind, EvalTail::kWeighted);
+  EXPECT_NE(decoded.eval_tail.logits, kNullRef);
+  EXPECT_FALSE(IsSourceRef(decoded.eval_tail.logits));
+  EXPECT_FALSE(IsSourceRef(decoded.eval_tail.a));
 }
 
 TEST(UpdateEngineLr, PastTheHorizonTheRateStaysAtTheDefaultFloor) {

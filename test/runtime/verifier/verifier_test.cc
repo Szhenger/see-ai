@@ -5,11 +5,14 @@
 // regression that every instruction the compiler emits validates.
 // =============================================================================
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <expected>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include "compiler/driver/update_compiler.h"
@@ -1266,6 +1269,430 @@ TEST(PlanValidator, ImmediateFloatsAreFiniteAndInRange) {
   q8.flags = up::kFlagQ8ColScale;
   q8.in[3] = up::MakeRodataRef(64);  // 4 floats, past B's 16 int8 bytes
   EXPECT_OK(ValidateInstruction(q8, kArena, kRodata, up::kSeeuVersion));
+  // The standalone scale's alpha and the fill's value: one multiplies every
+  // element and the other is stored into every element, so each is held as
+  // the same scale inside a kFusedMap is. Zero and a subnormal are values;
+  // a word nobody set (kNullRef) is not.
+  up::UpdateInstruction scale;
+  scale.opcode = static_cast<uint16_t>(up::OpCode::kScale);
+  scale.in[0] = up::MakeArenaRef(0);
+  scale.in[1] = up::MakeArenaRef(64);
+  scale.out[0] = 16;
+  up::UpdateInstruction fill;
+  fill.opcode = static_cast<uint16_t>(up::OpCode::kFill);
+  fill.in[0] = up::MakeArenaRef(0);
+  fill.out[0] = 16;
+  for (const float ok : {2.0f, -0.5f, 0.0f, -0.0f, 1e-42f}) {
+    scale.in[2] = f32(ok);
+    fill.in[1] = f32(ok);
+    EXPECT_OK(ValidateInstruction(scale, kArena, kRodata, up::kSeeuVersion));
+    EXPECT_OK(ValidateInstruction(fill, kArena, kRodata, up::kSeeuVersion));
+  }
+  for (const uint64_t bad : {f32(nan), f32(INFINITY), f32(-INFINITY),
+                             f32(2.0f) | (uint64_t{1} << 40), up::kNullRef}) {
+    scale.in[2] = bad;
+    fill.in[1] = bad;
+    refused(scale, up::kSeeuVersion, "scale alpha must be a finite float");
+    refused(fill, up::kSeeuVersion, "fill value must be a finite float");
+  }
+}
+
+TEST(PlanContract, TheHeadersEnumWordsEachNameAnEnumerator) {
+  // The engine runs the cosine schedule for one value of lr_schedule and a
+  // constant rate for every other, so an unknown word would train at the
+  // wrong rate without a word; optimizer_kind is held the same way.
+  up::SmfModel model = MakeMlp(6, 10, 3, 1);
+  ASSERT_OK_AND_ASSIGN(up::CompiledUpdate compiled,
+                       up::UpdateCompiler(BaseConfig(4)).Compile(model));
+  up::PlanHeader good;
+  std::memcpy(&good, compiled.plan.data(), sizeof(good));
+  const uint64_t size = compiled.plan.size();
+  for (const uint32_t known : {0u, 1u}) {
+    up::PlanHeader h = good;
+    h.lr_schedule = known;
+    EXPECT_OK(VerifyPlanContract(h, size));
+    h = good;
+    h.optimizer_kind = known;
+    EXPECT_OK(VerifyPlanContract(h, size));
+  }
+  for (const uint32_t unknown : {2u, 7u, 99u, 0xFFFFFFFFu}) {
+    up::PlanHeader h = good;
+    h.lr_schedule = unknown;
+    EXPECT_ERROR_CONTAINS(VerifyPlanContract(h, size),
+                          "lr_schedule " + std::to_string(unknown));
+    h = good;
+    h.optimizer_kind = unknown;
+    EXPECT_ERROR_CONTAINS(VerifyPlanContract(h, size),
+                          "optimizer_kind " + std::to_string(unknown));
+  }
+}
+
+// --- Every operand of every opcode is bounded --------------------------------
+//
+// One table: an opcode's smallest valid instruction (its dimension words,
+// immediates and flags) and the operands its kernel reads or writes, each
+// with the extent the kernel walks — stated here from the ISA table and the
+// backends' dispatch, not from the validator. The harness lays the operands
+// out apart from each other and then, one operand at a time, moves it flush
+// against the end of its address space (accepted), one element further
+// (refused), into rodata if the kernel writes it (refused), and into the
+// arena if its storage is rodata-only (refused). A new opcode is one row;
+// an opcode whose operands depend on a flag or an optional slot is one row
+// per form.
+
+// An operand's word in the instruction: in[0..3], then out[0..2].
+enum Slot : size_t { kIn0, kIn1, kIn2, kIn3, kOut0, kOut1, kOut2 };
+
+struct Operand {
+  Slot slot;
+  uint64_t elems;
+  bool write = false;
+  uint64_t elem_bytes = sizeof(float);
+  bool rodata_only = false;  // narrow weights and the embedding table
+};
+constexpr Operand R(Slot slot, uint64_t elems) { return {slot, elems}; }
+constexpr Operand W(Slot slot, uint64_t elems) { return {slot, elems, true}; }
+constexpr Operand Bytes(Slot slot, uint64_t elems) {
+  return {slot, elems, true, 1};  // the 8-bit moment codes
+}
+constexpr Operand Frozen(Slot slot, uint64_t elems, uint64_t elem_bytes) {
+  return {slot, elems, false, elem_bytes, true};
+}
+
+struct OperandRow {
+  const char* name;
+  up::UpdateInstruction shape;  // every word but the operands' refs
+  std::vector<Operand> operands;
+};
+
+uint64_t& WordOf(up::UpdateInstruction& ins, Slot slot) {
+  return slot < kOut0 ? ins.in[slot] : ins.out[slot - kOut0];
+}
+
+uint64_t F32(float f) { return uint64_t{std::bit_cast<uint32_t>(f)}; }
+
+/// An instruction's non-operand words: the opcode and the three out words.
+up::UpdateInstruction Shape(up::OpCode op, uint64_t out0 = 0, uint64_t out1 = 0,
+                            uint64_t out2 = 0) {
+  up::UpdateInstruction ins;
+  ins.opcode = static_cast<uint16_t>(op);
+  ins.out[0] = out0;
+  ins.out[1] = out1;
+  ins.out[2] = out2;
+  return ins;
+}
+up::UpdateInstruction Flagged(up::UpdateInstruction ins, uint16_t flags) {
+  ins.flags = flags;
+  return ins;
+}
+/// `ins` with an immediate (not a ref) in an in[] word.
+up::UpdateInstruction Imm(up::UpdateInstruction ins, Slot slot, uint64_t word) {
+  WordOf(ins, slot) = word;
+  return ins;
+}
+
+const std::vector<OperandRow>& OperandRows() {
+  using Op = up::OpCode;
+  // Unequal dimensions throughout, so an extent built from the wrong ones
+  // has another size. GEMM: M, N, K. Rows by columns: 2 x 3. Attention:
+  // B, S, H, d, giving td = B*S*H*d activations, pn = B*H*S*S cached
+  // probabilities, st = B*H*S stats rows of kAttnStatsWidth, t = B*S
+  // positions.
+  constexpr uint64_t M = 2, N = 3, K = 5;
+  constexpr uint64_t n = 3, rows = 2, cols = 3, nc = rows * cols;
+  constexpr uint64_t B = 3, S = 5, H = 7, d = 2;
+  constexpr uint64_t td = B * S * H * d, pn = B * H * S * S,
+                     st = B * H * S * up::kAttnStatsWidth, t = B * S;
+  constexpr uint64_t bs = up::PackWords(B, S), hd = up::PackWords(H, d),
+                     packed = up::PackAttnGeometry(B, S, H, d),
+                     rc = up::PackWords(rows, cols);
+  const uint64_t base = F32(10000.0f), temp = F32(2.0f);
+  constexpr uint64_t moments = up::kMomentBlock + 1;  // two blocks
+  constexpr uint64_t vocab = 5, dim = 3, tokens = 2;
+  const uint16_t bias = up::MakeEpilogueFlags(true, up::EpilogueAct::kNone);
+  const uint64_t add1 = up::MakeFusedStage(up::FusedStage::kAdd, 1);
+  const uint64_t mul2 = up::MakeFusedStage(up::FusedStage::kMul, 2);
+  const uint64_t silu = up::MakeFusedStage(up::FusedStage::kSilu);
+  const std::vector<Operand> gemm = {R(kIn0, M * K), R(kIn1, K * N),
+                                     W(kIn2, M * N)};
+  const auto with = [](std::vector<Operand> operands, Operand extra) {
+    operands.push_back(extra);
+    return operands;
+  };
+  const auto narrow = [&](uint64_t elem_bytes) {
+    return std::vector<Operand>{R(kIn0, M * K), Frozen(kIn1, K * N, elem_bytes),
+                                W(kIn2, M * N)};
+  };
+  const std::vector<Operand> binary = {R(kIn0, n), R(kIn1, n), W(kIn2, n)};
+  const std::vector<Operand> unary = {R(kIn0, n), W(kIn1, n)};
+  const std::vector<Operand> xent_fwd = {R(kIn0, nc), R(kIn1, rows), W(kIn2, 1),
+                                         W(kIn3, nc)};
+  const std::vector<Operand> xent_bwd = {R(kIn0, nc), R(kIn1, rows), R(kIn2, 1),
+                                         W(kIn3, nc)};
+  const std::vector<Operand> rope = {R(kIn0, td), W(kIn1, td)};
+  const std::vector<Operand> attn_fwd = {R(kIn0, td), R(kIn1, td), R(kIn2, td),
+                                         W(kIn3, td)};
+  const std::vector<Operand> attn_bwd = {R(kIn0, pn), R(kIn1, td), W(kIn2, td)};
+  const auto tiled_bwd = [&](bool stats_written) {
+    return std::vector<Operand>{R(kIn0, td),
+                                R(kIn1, td),
+                                R(kIn2, td),
+                                R(kIn3, td),
+                                {kOut0, st, stats_written},
+                                W(kOut1, td)};
+  };
+  static const std::vector<OperandRow> table = {
+      {"nop", Shape(Op::kNop), {}},
+      // GEMMs: A [M,K] (or [K,M]), B [K,N] (or [N,K]), C [M,N].
+      {"gemm_nn", Shape(Op::kGemmNN, M, N, K), gemm},
+      {"gemm_nt", Shape(Op::kGemmNT, M, N, K), gemm},
+      {"gemm_tn", Shape(Op::kGemmTN, M, N, K), gemm},
+      {"gemm_nn+bias", Flagged(Shape(Op::kGemmNN, M, N, K), bias),
+       with(gemm, R(kIn3, N))},
+      {"gemm_nn+addend",
+       Flagged(Shape(Op::kGemmNN, M, N, K), up::kFlagGemmAddend),
+       with(gemm, R(kIn3, M * N))},
+      {"gemm_nt+addend",
+       Flagged(Shape(Op::kGemmNT, M, N, K), up::kFlagGemmAddend),
+       with(gemm, R(kIn3, M * N))},
+      {"gemm_tn+addend",
+       Flagged(Shape(Op::kGemmTN, M, N, K), up::kFlagGemmAddend),
+       with(gemm, R(kIn3, M * N))},
+      {"gemm_acc_nn", Imm(Shape(Op::kGemmAccNN, M, N, K), kIn3, F32(0.5f)),
+       gemm},
+      {"gemm_nn_q8", Imm(Shape(Op::kGemmNNQ8, M, N, K), kIn3, F32(0.5f)),
+       narrow(1)},
+      {"gemm_nt_q8", Imm(Shape(Op::kGemmNTQ8, M, N, K), kIn3, F32(0.5f)),
+       narrow(1)},
+      // Per-column scales: one per output column of W — N forward, K in dX.
+      {"gemm_nn_q8+colscale",
+       Flagged(Shape(Op::kGemmNNQ8, M, N, K), up::kFlagQ8ColScale),
+       with(narrow(1), Frozen(kIn3, N, sizeof(float)))},
+      {"gemm_nt_q8+colscale",
+       Flagged(Shape(Op::kGemmNTQ8, M, N, K), up::kFlagQ8ColScale),
+       with(narrow(1), Frozen(kIn3, K, sizeof(float)))},
+      {"gemm_nn_bf16", Shape(Op::kGemmNNBF16, M, N, K), narrow(2)},
+      {"gemm_nn_bf16+bias", Flagged(Shape(Op::kGemmNNBF16, M, N, K), bias),
+       with(narrow(2), R(kIn3, N))},
+      {"gemm_nt_bf16", Shape(Op::kGemmNTBF16, M, N, K), narrow(2)},
+      // Elementwise and broadcast.
+      {"add_ew", Shape(Op::kAddEW, n), binary},
+      {"mul_ew", Shape(Op::kMulEW, n), binary},
+      {"relu_bwd", Shape(Op::kReluBwd, n), binary},
+      {"gelu_bwd", Shape(Op::kGeluBwd, n), binary},
+      {"silu_bwd", Shape(Op::kSiluBwd, n), binary},
+      {"add_bias",
+       Shape(Op::kAddBias, rows, cols),
+       {R(kIn0, nc), R(kIn1, cols), W(kIn2, nc)}},
+      {"relu_fwd", Shape(Op::kReluFwd, n), unary},
+      {"gelu_fwd", Shape(Op::kGeluFwd, n), unary},
+      {"silu_fwd", Shape(Op::kSiluFwd, n), unary},
+      {"scale", Imm(Shape(Op::kScale, n), kIn2, F32(2.0f)), unary},
+      {"copy", Shape(Op::kCopy, n), unary},
+      {"reduce_rows",
+       Shape(Op::kReduceRows, rows, cols),
+       {R(kIn0, nc), W(kIn1, cols)}},
+      {"fill", Imm(Shape(Op::kFill, n), kIn1, F32(0.0f)), {W(kIn0, n)}},
+      {"fused_map", Shape(Op::kFusedMap, n, silu), {R(kIn0, n), W(kIn3, n)}},
+      {"fused_map+slots",
+       Shape(Op::kFusedMap, n, add1 | mul2 << 8),
+       {R(kIn0, n), R(kIn1, n), R(kIn2, n), W(kIn3, n)}},
+      // Normalization: x and y [rows, cols], the affine [cols], the cached
+      // statistics [rows].
+      {"layer_norm_fwd",
+       Shape(Op::kLayerNormFwd, rc),
+       {R(kIn0, nc), R(kIn1, cols), R(kIn2, cols), W(kIn3, nc), W(kOut1, rows),
+        W(kOut2, rows)}},
+      {"layer_norm_bwd",
+       Shape(Op::kLayerNormBwd, 0, 0, rc),
+       {R(kIn0, nc), R(kIn1, nc), R(kIn2, cols), W(kIn3, nc), R(kOut0, rows),
+        R(kOut1, rows)}},
+      {"rms_norm_fwd",
+       Shape(Op::kRmsNormFwd, rc),
+       {R(kIn0, nc), R(kIn1, cols), W(kIn2, nc), W(kIn3, rows)}},
+      {"rms_norm_bwd",
+       Shape(Op::kRmsNormBwd, 0, rc),
+       {R(kIn0, nc), R(kIn1, nc), R(kIn2, cols), W(kIn3, nc), R(kOut0, rows)}},
+      // Losses: [rows, cols] logits or probabilities, one label a row, the
+      // one-float loss or seed.
+      {"softmax_xent_fwd", Shape(Op::kSoftmaxXEntFwd, rows, cols), xent_fwd},
+      {"softmax_xent_bwd", Shape(Op::kSoftmaxXEntBwd, rows, cols), xent_bwd},
+      {"softmax_xent_masked_fwd", Shape(Op::kSoftmaxXEntMaskedFwd, rows, cols),
+       xent_fwd},
+      {"softmax_xent_masked_bwd", Shape(Op::kSoftmaxXEntMaskedBwd, rows, cols),
+       xent_bwd},
+      {"mse_fwd", Shape(Op::kMseFwd, n), {R(kIn0, n), R(kIn1, n), W(kIn2, 1)}},
+      {"mse_bwd",
+       Shape(Op::kMseBwd, n),
+       {R(kIn0, n), R(kIn1, n), R(kIn2, 1), W(kIn3, n)}},
+      {"kl_distill_fwd",
+       Shape(Op::kKLDistillFwd, 0, rc, temp),
+       {R(kIn0, nc), R(kIn1, nc), W(kIn2, 1), W(kIn3, nc), W(kOut0, nc)}},
+      {"kl_distill_bwd",
+       Shape(Op::kKLDistillBwd, rc, temp),
+       {R(kIn0, nc), R(kIn1, nc), R(kIn2, 1), W(kIn3, nc)}},
+      // Clips and optimizer steps: in place over [n].
+      {"clip_norm",
+       Imm(Shape(Op::kClipNorm, n), kIn1, F32(1.0f)),
+       {W(kIn0, n)}},
+      {"sqnorm_accum", Shape(Op::kSqNormAccum, n), {R(kIn0, n), W(kIn1, 1)}},
+      {"clip_global",
+       Imm(Shape(Op::kClipGlobal, n), kIn2, F32(1.0f)),
+       {W(kIn0, n), R(kIn1, 1)}},
+      {"sgd_step", Shape(Op::kSgdStep, n), {W(kIn0, n), R(kIn1, n)}},
+      {"accumulate", Shape(Op::kAccumulate, n), {W(kIn0, n), R(kIn1, n)}},
+      {"adamw_step",
+       Shape(Op::kAdamWStep, n),
+       {W(kIn0, n), R(kIn1, n), W(kIn2, n), W(kIn3, n)}},
+      // The codes one byte a value; two scales a block.
+      {"adamw8_step",
+       Shape(Op::kAdamW8Step, moments),
+       {W(kIn0, moments), R(kIn1, moments), Bytes(kIn2, moments),
+        Bytes(kIn3, moments), W(kOut2, 2 * up::MomentBlocks(moments))}},
+      // Position and tokens: the angle table is [S, d/2, 2].
+      {"rope_fwd", Shape(Op::kRopeFwd, bs, hd, base), rope},
+      {"rope_bwd", Shape(Op::kRopeBwd, bs, hd, base), rope},
+      {"rope_fwd+table", Shape(Op::kRopeFwd, bs, hd, base),
+       with(rope, R(kIn2, S * d))},
+      {"rope_bwd+table", Shape(Op::kRopeBwd, bs, hd, base),
+       with(rope, R(kIn2, S * d))},
+      {"rope_table",
+       Shape(Op::kRopeTable, up::PackWords(S, d), base),
+       {W(kIn0, S * d)}},
+      {"embed_fwd",
+       Shape(Op::kEmbedFwd, tokens, up::PackWords(vocab, dim)),
+       {R(kIn0, tokens), Frozen(kIn1, vocab * dim, sizeof(float)),
+        W(kIn2, tokens * dim)}},
+      // Cached attention.
+      {"attn_fwd", Shape(Op::kAttnFwd, 0, bs, hd),
+       with(attn_fwd, W(kOut0, pn))},
+      {"segment_starts",
+       Shape(Op::kSegmentStarts, bs, 7),
+       {R(kIn0, t), W(kIn1, t)}},
+      {"attn_fwd_seg", Shape(Op::kAttnFwdSeg, 0, packed),
+       with(with(attn_fwd, W(kOut0, pn)), R(kOut2, t))},
+      {"attn_dp",
+       Shape(Op::kAttnDP, bs, hd),
+       {R(kIn0, td), R(kIn1, td), W(kIn2, pn)}},
+      {"attn_dv", Shape(Op::kAttnDV, bs, hd), attn_bwd},
+      {"softmax_rows_bwd",
+       Shape(Op::kSoftmaxRowsBwd, rc),
+       {R(kIn0, nc), R(kIn1, nc), W(kIn2, nc)}},
+      {"attn_dq", Shape(Op::kAttnDQ, bs, hd), attn_bwd},
+      {"attn_dk", Shape(Op::kAttnDK, bs, hd), attn_bwd},
+      // Tiled attention: the stats row replaces the cache; only dQ writes it.
+      {"attn_fwd_tiled", Shape(Op::kAttnFwdTiled, 0, bs, hd),
+       with(attn_fwd, W(kOut0, st))},
+      {"attn_fwd_tiled_seg", Shape(Op::kAttnFwdTiledSeg, 0, packed),
+       with(with(attn_fwd, W(kOut0, st)), R(kOut2, t))},
+      {"attn_dq_tiled", Shape(Op::kAttnDQTiled, 0, 0, packed), tiled_bwd(true)},
+      {"attn_dk_tiled", Shape(Op::kAttnDKTiled, 0, 0, packed),
+       tiled_bwd(false)},
+      {"attn_dv_tiled", Shape(Op::kAttnDVTiled, 0, 0, packed),
+       tiled_bwd(false)},
+  };
+  return table;
+}
+
+/// A row's instruction with every operand laid out apart from the others,
+/// and address spaces that end in a free tail wide enough for any of them.
+struct PlacedRow {
+  up::UpdateInstruction ins;
+  uint64_t size[2] = {0, 0};  // the arena's, then the rodata's
+  uint64_t free[2] = {0, 0};  // where each space's free tail starts
+};
+
+constexpr uint64_t kPlacementUnit = 16;
+
+PlacedRow Place(const OperandRow& row) {
+  const auto padded = [](uint64_t bytes) {
+    return (bytes / kPlacementUnit + 2) * kPlacementUnit;
+  };
+  PlacedRow placed{row.shape};
+  uint64_t widest = 0;
+  for (const Operand& o : row.operands) {
+    const uint64_t bytes = o.elems * o.elem_bytes;
+    uint64_t& at = placed.free[o.rodata_only];
+    WordOf(placed.ins, o.slot) =
+        o.rodata_only ? up::MakeRodataRef(at) : up::MakeArenaRef(at);
+    at += padded(bytes);
+    widest = std::max(widest, bytes);
+  }
+  for (int space = 0; space < 2; ++space)
+    placed.size[space] = placed.free[space] + padded(widest);
+  return placed;
+}
+
+std::expected<void, std::string> Validate(const up::UpdateInstruction& ins,
+                                          const PlacedRow& placed) {
+  return ValidateInstruction(ins, placed.size[0], placed.size[1],
+                             up::kSeeuVersion);
+}
+
+/// `placed`'s instruction with operand `o` at `offset` of the arena or the
+/// rodata.
+up::UpdateInstruction Moved(const PlacedRow& placed, const Operand& o,
+                            bool rodata, uint64_t offset) {
+  up::UpdateInstruction ins = placed.ins;
+  WordOf(ins, o.slot) =
+      rodata ? up::MakeRodataRef(offset) : up::MakeArenaRef(offset);
+  return ins;
+}
+
+TEST(PlanValidator, EveryOperandOfEveryOpcodeIsBounded) {
+  for (const OperandRow& row : OperandRows()) {
+    const PlacedRow placed = Place(row);
+    const std::string opcode =
+        "(opcode " + std::to_string(row.shape.opcode) + ")";
+    if (const auto r = Validate(placed.ins, placed); !r)
+      ADD_FAILURE(std::string(row.name) + " was refused: " + r.error());
+    for (const Operand& o : row.operands) {
+      const std::string where =
+          std::string(row.name) + ", operand word " + std::to_string(o.slot);
+      const auto refused = [&](const up::UpdateInstruction& ins,
+                               const char* what) {
+        const auto r = Validate(ins, placed);
+        if (r.has_value())
+          ADD_FAILURE(where + ": " + what + " was accepted");
+        else if (r.error().find(opcode) == std::string::npos)
+          ADD_FAILURE(
+              where + ": " + what +
+              " was refused without naming the instruction: " + r.error());
+      };
+      const bool rodata = o.rodata_only;
+      const uint64_t flush = placed.size[rodata] - o.elems * o.elem_bytes;
+      if (const auto r = Validate(Moved(placed, o, rodata, flush), placed); !r)
+        ADD_FAILURE(where + ": an extent ending with its space was refused: " +
+                    r.error());
+      refused(Moved(placed, o, rodata, flush + o.elem_bytes),
+              "an extent one element past its space");
+      if (o.write)
+        refused(Moved(placed, o, true, placed.free[1]),
+                "a written operand in rodata");
+      if (o.rodata_only)
+        refused(Moved(placed, o, false, placed.free[0]),
+                "a rodata-only operand in the arena");
+    }
+  }
+}
+
+TEST(PlanValidator, TheOperandTableCoversEveryOpcode) {
+  // The validator's switch is held to the opcode enum by the compiler, so
+  // the words it knows are the instruction set: each needs a row above, and
+  // a row for a word it does not know is a row for nothing.
+  std::vector<bool> has_row(size_t{1} << 16, false);
+  for (const OperandRow& row : OperandRows()) has_row[row.shape.opcode] = true;
+  for (uint32_t word = 0; word <= 0xFFFFu; ++word) {
+    up::UpdateInstruction ins;
+    ins.opcode = static_cast<uint16_t>(word);
+    const auto r = ValidateInstruction(ins, kArena, kRodata, up::kSeeuVersion);
+    const bool known =
+        r.has_value() || r.error().find("unknown opcode") == std::string::npos;
+    if (known != has_row[word])
+      ADD_FAILURE("opcode " + std::to_string(word) +
+                  (known ? " has no row in the operand table"
+                         : " has a row but is not an opcode"));
+  }
 }
 
 }  // namespace

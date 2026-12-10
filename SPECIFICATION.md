@@ -368,9 +368,9 @@ decodes, validates and sequences the plan; the backend executes it.
   on Apple) is wrapped zero-copy too; a heap-resident plan is copied once at
   load, and the device label says which.
 - **Batching.** Consecutive GPU instructions encode into one command buffer
-  through one serial compute encoder; a CPU-resident instruction (the three
-  loss families, the embedding gather) waits only for pending GPU work it
-  depends on, decided from the validator's operand extents
+  through one serial compute encoder; a CPU-resident instruction (the MSE
+  and KL loss families) waits only for pending GPU work it depends on,
+  decided from the validator's operand extents
   (`DescribeInstruction`) — dependency tracking is never looser than the
   bounds proof. A command buffer that ends in any state but Completed is an
   executor diagnostic, never a silent fallback.
@@ -385,8 +385,9 @@ decodes, validates and sequences the plan; the backend executes it.
   `dSᵀ Q` are batched GEMMs over the `[B·S, H·d]` activations plus a causal
   row-softmax pair. Elementwise, RoPE, LayerNorm/RMSNorm (one simdgroup
   per row), ReduceRows, ClipNorm (the CPU's chunk geometry, partials
-  combined in chunk order), SGD and AdamW complete the library; the loss
-  families and the embedding gather stay on the CPU.
+  combined in chunk order), SGD, AdamW, the embedding gather and the
+  softmax cross-entropy losses complete the library; the MSE and KL loss
+  families stay on the CPU.
 - **Determinism is per-backend.** A backend is bitwise-reproducible against
   itself (tested run-to-run); CPU and GPU compare at tolerance (tested on
   every program family the compiler emits), and the backend is recorded in

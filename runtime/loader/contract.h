@@ -57,8 +57,9 @@ namespace seeml::update_rt {
 
 /// The plan header is self-consistent with a blob of `plan_size` bytes:
 /// no section size overflows, every section lies inside the blob, the
-/// arena dominates its persistent segment and image, and the input, label,
-/// and loss I/O slots lie inside the mutable arena.
+/// arena dominates its persistent segment and image, the input, label,
+/// and loss I/O slots lie inside the mutable arena, and the schedule and
+/// optimizer words each name an enumerator.
 [[nodiscard]] std::expected<void, std::string> VerifyPlanContract(
     const seeml::update::PlanHeader& header, uint64_t plan_size);
 

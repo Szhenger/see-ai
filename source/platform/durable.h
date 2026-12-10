@@ -2,6 +2,7 @@
 #define SEEML_SOURCE_PLATFORM_DURABLE_H_
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 #else
+#include <fcntl.h>
 #include <io.h>
 #include <windows.h>
 #endif
@@ -36,6 +38,42 @@ namespace seeml::platform {
 using FileHandle = intptr_t;
 inline constexpr FileHandle kNoFile = -1;
 
+/// The steps of a durable replace, in the order the storage discipline
+/// takes them: every byte handed to the file, the file synced, the file
+/// renamed over its destination, the destination's directory synced.
+enum class DurableStep : uint8_t {
+  kWritten,
+  kFileSync,
+  kReplace,
+  kDirectorySync,
+};
+
+/// A test's record of the durable steps that succeeded while it was armed.
+/// `count` runs past the capacity, so a step taken too often still shows.
+struct DurableTrace {
+  static constexpr size_t kCapacity = 16;
+  DurableStep steps[kCapacity] = {};
+  size_t count = 0;
+};
+
+/// The armed trace: null outside a test, and then a step costs one relaxed
+/// load and an untaken branch. A test arms it around writes it issues from
+/// one thread; the record itself is not synchronized.
+inline std::atomic<DurableTrace*> g_durable_trace{nullptr};
+
+/// Records `step` in the armed trace when `ok`; returns `ok`. The syncs and
+/// the replace below record themselves, so a caller that skips one cannot
+/// still show it.
+inline bool NoteDurableStep(DurableStep step, bool ok = true) {
+  DurableTrace* trace = g_durable_trace.load(std::memory_order_relaxed);
+  if (trace != nullptr && ok) {
+    if (trace->count < DurableTrace::kCapacity)
+      trace->steps[trace->count] = step;
+    ++trace->count;
+  }
+  return ok;
+}
+
 /// This process's id (the sidecar names carry it).
 inline uint64_t ProcessId() {
 #ifndef _WIN32
@@ -53,6 +91,23 @@ inline FileHandle CreateForWrite(const std::string& path) {
 #else
   HANDLE h = ::CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  return h == INVALID_HANDLE_VALUE ? kNoFile : reinterpret_cast<FileHandle>(h);
+#endif
+}
+
+/// Creates `path` for reading and writing, and only creates: kNoFile when
+/// anything already has that name — a symlink included, which is never
+/// followed. The mode is CreateForWrite's. Others may read the file while
+/// it is open (the commit hashes its sidecar by path before patching it).
+inline FileHandle CreateExclusive(const std::string& path) {
+#ifndef _WIN32
+  const int fd =
+      ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+  return fd < 0 ? kNoFile : static_cast<FileHandle>(fd);
+#else
+  HANDLE h =
+      ::CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
   return h == INVALID_HANDLE_VALUE ? kNoFile : reinterpret_cast<FileHandle>(h);
 #endif
 }
@@ -109,10 +164,11 @@ inline int64_t WriteSome(FileHandle f, const uint8_t* data, size_t n,
 /// on every other POSIX host, FlushFileBuffers on Win32.
 [[nodiscard]] inline bool SyncFile(FileHandle f) {
 #ifndef _WIN32
-  return SyncDescriptor(static_cast<int>(f));
+  const bool synced = SyncDescriptor(static_cast<int>(f));
 #else
-  return ::FlushFileBuffers(reinterpret_cast<HANDLE>(f)) != 0;
+  const bool synced = ::FlushFileBuffers(reinterpret_cast<HANDLE>(f)) != 0;
 #endif
+  return NoteDurableStep(DurableStep::kFileSync, synced);
 }
 
 [[nodiscard]] inline bool CloseFile(FileHandle f) {
@@ -138,11 +194,13 @@ inline void RemoveFile(const std::string& path) {
 [[nodiscard]] inline bool AtomicReplace(const std::string& from,
                                         const std::string& to) {
 #ifndef _WIN32
-  return std::rename(from.c_str(), to.c_str()) == 0;
+  const bool replaced = std::rename(from.c_str(), to.c_str()) == 0;
 #else
-  return ::MoveFileExA(from.c_str(), to.c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+  const bool replaced =
+      ::MoveFileExA(from.c_str(), to.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #endif
+  return NoteDurableStep(DurableStep::kReplace, replaced);
 }
 
 /// Creates (or truncates) `path` as a stdio stream for writing; nullptr on
@@ -163,14 +221,34 @@ inline void RemoveFile(const std::string& path) {
 #endif
 }
 
+/// A binary read/write stdio stream over `f`, a CreateExclusive handle,
+/// which the stream then owns; nullptr on failure, with `f` closed.
+[[nodiscard]] inline std::FILE* StreamOver(FileHandle f) {
+#ifndef _WIN32
+  std::FILE* stream = ::fdopen(static_cast<int>(f), "w+b");
+  if (stream == nullptr) ::close(static_cast<int>(f));
+  return stream;
+#else
+  const int fd = ::_open_osfhandle(f, _O_BINARY);
+  if (fd < 0) {
+    ::CloseHandle(reinterpret_cast<HANDLE>(f));
+    return nullptr;
+  }
+  std::FILE* stream = ::_fdopen(fd, "w+b");
+  if (stream == nullptr) ::_close(fd);
+  return stream;
+#endif
+}
+
 /// SyncFile for a stdio stream (already fflush'ed by the caller).
 [[nodiscard]] inline bool SyncStream(std::FILE* f) {
 #ifndef _WIN32
-  return SyncDescriptor(::fileno(f));
+  const bool synced = SyncDescriptor(::fileno(f));
 #else
-  return ::FlushFileBuffers(
-             reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f)))) != 0;
+  const bool synced = ::FlushFileBuffers(reinterpret_cast<HANDLE>(
+                          _get_osfhandle(_fileno(f)))) != 0;
 #endif
+  return NoteDurableStep(DurableStep::kFileSync, synced);
 }
 
 /// A 64-bit absolute seek. CRT fseek takes a 32-bit long on Windows: a
@@ -235,7 +313,7 @@ inline std::string ParentDirectory(const std::string& path) {
   if (dfd < 0) return false;
   const bool synced = SyncDescriptor(dfd);
   ::close(dfd);
-  return synced;
+  return NoteDurableStep(DurableStep::kDirectorySync, synced);
 #else
   (void)path;
   return false;

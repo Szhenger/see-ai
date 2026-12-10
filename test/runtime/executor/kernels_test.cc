@@ -794,10 +794,11 @@ std::vector<float> RunAtWidth(size_t threads, size_t out_size, Fn&& fill) {
 TEST(ParallelDeterminism, GemmNtTailPathsAreThreadCountInvariant) {
   // #66's eight-lane NT core: K = 21 runs the 8-lane main loop AND the
   // k % 8 tail, N = 259 runs the 4-column path AND the 1-column path across
-  // the kTileN boundary (256), M = 5 gives one ragged row chunk. Both NT
-  // variants must be bit-identical at 1 and 8 threads — the lane rule is a
-  // pure function of K.
-  const size_t M = 5, N = 259, K = 21;
+  // the kTileN boundary (256), M = 69 is two tasks (the grid's row bands
+  // are 64 rows), the second a ragged five rows. Both NT variants must be
+  // bit-identical at 1 and 8 threads — the lane rule is a pure function of
+  // K.
+  const size_t M = 69, N = 259, K = 21;
   const std::vector<float> a = RandnVector(M * K, 15);
   const std::vector<float> bt = RandnVector(N * K, 16);
   std::vector<int8_t> q8(N * K);
@@ -981,7 +982,9 @@ TEST(Gemm, Q8NtIsBitwiseTheF32NtOverTheWidenedMatrixTimesScale) {
 }
 
 TEST(ParallelDeterminism, GemmFamilyIsThreadCountInvariant) {
-  const size_t M = 64, N = 96, K = 48;
+  // M = 69 is two tasks — a full 64-row band and a ragged five rows; at 64
+  // rows or fewer both widths would run the one same call.
+  const size_t M = 69, N = 96, K = 48;
   const std::vector<float> a = RandnVector(M * K, 11);
   const std::vector<float> b = RandnVector(K * N, 12);
   const std::vector<float> bt = RandnVector(N * K, 13);
@@ -1083,8 +1086,14 @@ TEST(ParallelDeterminism, LossReductionsAreThreadCountInvariant) {
     std::memcpy(out + 1, probs.data(),
                 std::min<size_t>(N * C, 63) * sizeof(float));
   };
+  // MseFwd sums a chunk per kGrainCheap elements: several chunks, the last
+  // one ragged, or both widths run the one same loop.
+  const size_t mse_n = 2 * k::kGrainCheap + 1000;
+  ASSERT_GT(seeml::update::ParallelChunkCount(mse_n, k::kGrainCheap), 1u);
+  const std::vector<float> mse_pred = RandnVector(mse_n, 23);
+  const std::vector<float> mse_target = RandnVector(mse_n, 24);
   auto mse = [&](float* out) {
-    k::MseFwd(logits.data(), targets.data(), out, N * C);
+    k::MseFwd(mse_pred.data(), mse_target.data(), out, mse_n);
   };
   auto kl = [&](float* out) {
     std::vector<float> p_s(N * C), p_t(N * C);

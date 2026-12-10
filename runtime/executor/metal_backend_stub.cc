@@ -11,6 +11,7 @@ namespace seeml::update_rt {
 
 bool MetalBackendAvailable() { return false; }
 MetalDeviceInfo DescribeMetalDevice() { return {}; }
+bool MetalDispatchFits32(const update::UpdateInstruction&) { return false; }
 
 std::expected<std::unique_ptr<ExecutorBackend>, std::string>
 CreateMetalBackend() {

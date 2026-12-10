@@ -1022,9 +1022,13 @@ struct ReportContext {
   bool outputs_ok = true;
   if (report_path.empty()) return outputs_ok;
   // Staged and renamed into place, every write checked: a truncated
-  // report under the real name is worse than none (CR4 #145 F66).
-  const std::string staged = report_path + ".tmp";
-  std::FILE* f = seeml::platform::OpenStreamForWrite(staged);
+  // report under the real name is worse than none (CR4 #145 F66). The
+  // sidecar's name is this run's own, so one a killed run left is never
+  // written over: it is collected here, at the next report to the path,
+  // as a checkpoint's and the commit's are — only a dead writer's.
+  (void)seeml::update_rt::CollectDeadSidecars(report_path);
+  std::string staged;
+  std::FILE* f = seeml::update_rt::OpenSidecarStream(report_path, &staged);
   if (!f) {
     std::fprintf(stderr, "seeml-update: cannot write --report '%s'\n",
                  report_path.c_str());
@@ -1144,8 +1148,11 @@ struct ReportContext {
   // could be on the medium and its report not).
   const bool bad = std::ferror(f) != 0 || std::fflush(f) != 0 ||
                    !seeml::platform::SyncStream(f);
+  // The seam's replace, as the commit's is: the CRT rename cannot replace
+  // an existing file on Windows, where every report after a path's first
+  // would fail here.
   if (std::fclose(f) != 0 || bad ||
-      std::rename(staged.c_str(), report_path.c_str()) != 0) {
+      !seeml::platform::AtomicReplace(staged, report_path)) {
     std::fprintf(stderr, "seeml-update: failed writing --report '%s'\n",
                  report_path.c_str());
     std::remove(staged.c_str());

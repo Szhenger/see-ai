@@ -53,7 +53,9 @@ this interpreter then replays the section, executing instruction i on
 exactly the bytes the C++ runtime had before its instruction i, comparing
 its writes against the trace at  |a - b| <= atol + rtol * max|b|  (a
 per-tensor scale: a cancellation residue is judged against the tensor it
-lives in), and adopting the C++ bytes before instruction i+1. Each opcode
+lives in; an integer output — the document starts — must be equal, and
+an 8-bit moment code within one level), and adopting the C++ bytes before
+instruction i+1. Each opcode
 is therefore judged alone: no upstream rounding is amplified into a
 downstream verdict (AdamW's first steps divide by |g| + eps, which turns
 1e-7 of gradient noise into a visible parameter difference), and a
@@ -368,12 +370,29 @@ def metadata_violation(h, blob, relaxed_instructions, quantized_instructions=0):
     return None, m
 
 
+def header_enum_violation(h):
+    """VerifyPlanContract's rule after PlanHeaderViolation
+    (runtime/loader/contract.cc), in its order and words: the schedule and
+    optimizer words each name an enumerator (LrSchedule: 0 constant, 1
+    cosine with warmup; OptimizerKind: 0 SGD, 1 AdamW — source/plan/
+    config.h, literals here as the version gates are). The device refuses
+    any other word at load; `effective_lr` below would run it at a constant
+    rate, as the engine would have."""
+    if h.lr_schedule not in (0, 1):
+        return f"plan header lr_schedule {h.lr_schedule} is not a known schedule"
+    if h.optimizer_kind not in (0, 1):
+        return (f"plan header optimizer_kind {h.optimizer_kind} is not a "
+                "known optimizer")
+    return None
+
+
 class Plan:
     """A parsed .seeu blob: the header as attributes, the four instruction
     streams, and the byte sections. The device's load contract is checked
-    here (header_violation) because nothing downstream re-checks it — this
-    is a build-host tool, but it must neither index outside a file someone
-    handed it nor run a plan the device would refuse."""
+    here (header_violation, header_enum_violation) because nothing
+    downstream re-checks it — this is a build-host tool, but it must
+    neither index outside a file someone handed it nor run a plan the
+    device would refuse."""
 
     def __init__(self, blob, path="<memory>"):
         self.path, self.blob = path, blob
@@ -386,7 +405,7 @@ class Plan:
         if not SEEU_OLDEST <= self.version <= SEEU_NEWEST:
             raise PlanError(f"{path}: plan version {self.version} is outside "
                             f"[{SEEU_OLDEST}, {SEEU_NEWEST}]")
-        why = header_violation(self, len(blob))
+        why = header_violation(self, len(blob)) or header_enum_violation(self)
         if why:
             raise PlanError(f"{path}: {why}")
         self.sections = {}
@@ -475,6 +494,19 @@ class Plan:
                         bits_f32(ins.src[3]))):
                     raise PlanError(f"{where}: the accumulating GEMM's "
                                     "alpha must be a finite float")
+                # The standalone scale's alpha (in[2]) and the fill's value
+                # (in[1]), held the same way — the validator's rule of
+                # 2026-12-08: one multiplies every element, the other is
+                # stored into every element. Zero is a value; a word nobody
+                # set (the null ref) is not.
+                if op == 9 and (ins.src[2] >> 32 != 0 or not math.isfinite(
+                        bits_f32(ins.src[2]))):
+                    raise PlanError(f"{where}: the scale alpha must be a "
+                                    "finite float")
+                if op == 19 and (ins.src[1] >> 32 != 0 or not math.isfinite(
+                        bits_f32(ins.src[1]))):
+                    raise PlanError(f"{where}: the fill value must be a "
+                                    "finite float")
                 # The rotary base (rope fwd / bwd out[2], the table's
                 # out[1]): finite and above 1, the high word zero, as the
                 # validator holds it — the interpreter takes its log.
@@ -1333,7 +1365,8 @@ def _count(shape):
 
 class Memory:
     """The two address spaces of a plan. `recorder`, when set, receives
-    (arena_offset, f32 ndarray) for every arena write — the diff trace."""
+    (arena_offset, ndarray) for every arena write — the diff trace: f32, or
+    the stored type of a host write (the 8-bit codes, an integer table)."""
 
     def __init__(self, plan, backend):
         self.plan, self.x, self.np = plan, backend, backend.np
@@ -2172,7 +2205,7 @@ def _attn_fwd(m, x, ins, step):
 def _segment_starts(m, x, ins, step):
     """v25 (#191): every position's document start, one past the last
     out[1] id (the document separator, #218) strictly before it — written
-    as the i32 bits the runtime writes."""
+    as the i32 the runtime writes, which the differ holds exactly."""
     import numpy as np
     b, s = hi_lo(ins.out[0])
     eos = int(ins.out[1])
@@ -2184,7 +2217,7 @@ def _segment_starts(m, x, ins, step):
             starts[bi, t] = start
             if tokens[bi, t] == eos:
                 start = t + 1
-    m.write(ins.src[1], x.host(starts.reshape(-1).view("<f4")))
+    m.write_host(ins.src[1], starts.reshape(-1))
 
 
 def _attn_fwd_seg(m, x, ins, step):
@@ -2517,22 +2550,33 @@ class Executor:
         named as the loader names them (ScanEvalTail): only when the
         softmax is the program's last instruction, so nothing after it can
         have written over them — otherwise None, and a row below the
-        probability floor keeps the floor."""
+        probability floor keeps the floor. And as the loader closes: the
+        engine reads a tail's operands through the arena and rodata alone,
+        so a loss with an operand in the source model (which the eval
+        program may read, v17) is weighted — this interpreter could read
+        it, and would then score a set the device does not."""
         p = self.plan
         last = p.sections["eval"][-1] if p.sections["eval"] else None
+
+        def named(*tail):
+            refs = tail[1:3] + tail[4:5]  # a, b and, for a softmax, logits
+            if any(ref is not None and is_source_ref(ref) for ref in refs):
+                return ("weighted",)
+            return tail
         for ins in p.sections["eval"]:
             logits_ref = ins.src[0] if ins is last else None
             if ins.opcode == 11 and ins.src[2] == p.loss_ref and \
                     ins.out[0] == p.batch:
-                return ("xent", ins.src[3], ins.src[1], ins.out[1],
-                        logits_ref)
+                return named("xent", ins.src[3], ins.src[1], ins.out[1],
+                             logits_ref)
             if ins.opcode == 51 and ins.src[2] == p.loss_ref and \
                     ins.out[0] == p.batch:
-                return ("xent_masked", ins.src[3], ins.src[1], ins.out[1],
-                        logits_ref)
+                return named("xent_masked", ins.src[3], ins.src[1],
+                             ins.out[1], logits_ref)
             if ins.opcode == 13 and ins.src[2] == p.loss_ref and \
                     p.batch and ins.out[0] % p.batch == 0:
-                return ("mse", ins.src[0], ins.src[1], ins.out[0] // p.batch)
+                return named("mse", ins.src[0], ins.src[1],
+                             ins.out[0] // p.batch)
         return ("weighted",)
 
     def _real_row_loss(self, tail, real):
@@ -2722,7 +2766,7 @@ class Differ:
         self.np, self.rtol, self.atol = np, rtol, atol
         self.per_opcode, self.failures, self.compared = {}, [], 0
         # The structural subset of `failures` (instruction count, write
-        # set, shape): what no tolerance can excuse. A certificate's
+        # set, shape, an integer output): what no tolerance can excuse. A certificate's
         # verify reads this, not `agrees`, since a certified site is
         # allowed past the diff tolerance by design (review F41).
         self.mismatches = []
@@ -2776,6 +2820,30 @@ class Differ:
                 f"levels (element {at}: here {int(got[at])}, "
                 f"C++ {int(ref[at])})")
 
+    def _integers(self, label, index, name, off, got, ref):
+        """An integer output (the oracle wrote it typed: Memory.write_host)
+        against the device's bytes: equal, element for element. No tolerance
+        applies — as float32 bits a small integer is a denormal, under any
+        absolute floor."""
+        np = self.np
+        ref = ref.view(np.uint8)
+        if ref.size != got.nbytes:
+            self._mismatch(f"{label} #{index} {name} @{off}: {got.nbytes} "
+                           f"bytes of integers vs {ref.size}")
+            return
+        ref = ref.view(got.dtype)
+        self.compared += 1
+        stat = self.per_opcode.setdefault(name, new_stat(name))
+        stat["extents"] += 1
+        stat["integer_extents"] = stat.get("integer_extents", 0) + 1
+        wrong = np.flatnonzero(got != ref)
+        if wrong.size:
+            at = int(wrong[0])
+            self._mismatch(
+                f"{label} #{index} {name} @{off}: {wrong.size} of {got.size} "
+                f"integers differ (element {at}: here {int(got[at])}, "
+                f"C++ {int(ref[at])})")
+
     def outside(self, label, before, after, trace):
         """N33 (CR2 #143): a byte the C++ backend changed outside every
         extent its validator declared written is a kernel writing where
@@ -2825,6 +2893,9 @@ class Differ:
                 got = mine_by_off[off]
                 if got.dtype in (np.int8, np.uint8):
                     self._codes(label, index, name, off, got, ref)
+                    continue
+                if got.dtype.kind in "iu":
+                    self._integers(label, index, name, off, got, ref)
                     continue
                 if got.shape != ref.shape:
                     self._mismatch(f"{label} #{index} {name} @{off}: "

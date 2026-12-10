@@ -175,6 +175,14 @@ struct InstructionProof {
     return diag::validating::Error("unknown opcode " +
                                    std::to_string(ins.opcode));
   }
+  // A scalar a kernel multiplies by or stores, as f32 bits in a word's low
+  // half: finite, the high half zero. The rule every immediate float starts
+  // from; an opcode whose scalar has a range adds it. Zero stays a value:
+  // the compiler fills with it and scales by a zero loss weight.
+  static bool FiniteImmediate(uint64_t word) {
+    return up::HighWord(word) == 0 &&
+           std::isfinite(std::bit_cast<float>(static_cast<uint32_t>(word)));
+  }
   // The KL temperature word: the low half is T at every version, and both
   // softmaxes divide by it — a non-positive or non-finite T inverts or
   // dissolves them (CR1 #142 F17 / F10), so it is a finite float within
@@ -217,7 +225,7 @@ struct InstructionProof {
   [[nodiscard]] std::expected<void, std::string> ClipThresholdOk(
       uint64_t word, const char* what) const {
     const float clip = std::bit_cast<float>(static_cast<uint32_t>(word));
-    if (up::HighWord(word) != 0 || !std::isfinite(clip) || clip <= 0.0f)
+    if (!FiniteImmediate(word) || clip <= 0.0f)
       return diag::validating::Error(std::string(what) +
                                      " must be a finite positive float");
     return {};
@@ -452,7 +460,7 @@ std::expected<void, std::string> InstructionProof::Gemm() {
   // dequantized the whole weight to nothing or to NaN).
   if (q8 && !(ins.flags & up::kFlagQ8ColScale)) {
     const float scale = std::bit_cast<float>(static_cast<uint32_t>(ins.in[3]));
-    if (up::HighWord(ins.in[3]) != 0 || !std::isfinite(scale) || scale <= 0.0f)
+    if (!FiniteImmediate(ins.in[3]) || scale <= 0.0f)
       return diag::validating::Error(
           "quantized GEMM dequant scale must be a finite positive float");
   }
@@ -465,16 +473,11 @@ std::expected<void, std::string> InstructionProof::Gemm() {
       return Fail();
   }
   // The accumulating GEMM's alpha (C += alpha * A @ B; the merge
-  // program's adapter scale) is an f32 in in[3]'s low word. Every float an
-  // instruction carries is proven finite before a kernel multiplies by it
-  // (CR1 #142); this one was not, and a NaN alpha made every delta NaN
-  // (review 2026-11-25).
-  if (oc == up::OpCode::kGemmAccNN) {
-    const float alpha = std::bit_cast<float>(static_cast<uint32_t>(ins.in[3]));
-    if (up::HighWord(ins.in[3]) != 0 || !std::isfinite(alpha))
-      return diag::validating::Error(
-          "accumulating GEMM alpha must be a finite float");
-  }
+  // program's adapter scale) is an f32 in in[3]'s low word: a NaN there
+  // makes every merged delta NaN.
+  if (oc == up::OpCode::kGemmAccNN && !FiniteImmediate(ins.in[3]))
+    return diag::validating::Error(
+        "accumulating GEMM alpha must be a finite float");
   // The addend (v14, f32 GEMMs only — proved above): in[3] is a read of
   // M*N floats, disjoint from the written C like every other operand.
   if ((ins.flags & up::kFlagGemmAddend) && !RefOk(ins.in[3], mn, false))
@@ -507,6 +510,11 @@ std::expected<void, std::string> InstructionProof::Elementwise() {
     case up::OpCode::kCopy:
       if (!RefOk(ins.in[0], d0, false) || !RefOk(ins.in[1], d0, true))
         return Fail();
+      // kScale's alpha rides in[2]: the multiplier of every element, held
+      // as the same scale inside a kFusedMap is.
+      if (static_cast<up::OpCode>(ins.opcode) == up::OpCode::kScale &&
+          !FiniteImmediate(ins.in[2]))
+        return diag::validating::Error("scale alpha must be a finite float");
       return Disjoint();
     case up::OpCode::kReduceRows:
       if (!MulOk(d0, d1, &mn)) return Fail();
@@ -515,6 +523,9 @@ std::expected<void, std::string> InstructionProof::Elementwise() {
       return Disjoint();
     case up::OpCode::kFill:
       if (!RefOk(ins.in[0], d0, true)) return Fail();
+      // The value rides in[1] and is stored into every element.
+      if (!FiniteImmediate(ins.in[1]))
+        return diag::validating::Error("fill value must be a finite float");
       return Disjoint();
     case up::OpCode::kFusedMap: {
       // The micro-program is proven like everything else (FusedProgramOk);
@@ -694,8 +705,7 @@ std::expected<void, std::string> InstructionProof::RopeAndEmbedding() {
       // angle degenerate or NaN — reject it here, not as a NaN loss later.
       const float base =
           std::bit_cast<float>(static_cast<uint32_t>(ins.out[2]));
-      if (up::HighWord(ins.out[2]) != 0 || !std::isfinite(base) || base <= 1.0f)
-        return Fail();
+      if (!FiniteImmediate(ins.out[2]) || base <= 1.0f) return Fail();
       if (!RefOk(ins.in[0], td, false) || !RefOk(ins.in[1], td, true))
         return Fail();
       // The optional angle table (v12): [S, d/2, 2] = S*d floats, the
@@ -718,8 +728,8 @@ std::expected<void, std::string> InstructionProof::RopeAndEmbedding() {
       const uint64_t S = up::HighWord(d0), d = up::LowWord(d0);
       const float base = std::bit_cast<float>(static_cast<uint32_t>(d1));
       uint64_t table = 0;
-      if (S == 0 || d == 0 || d % 2 != 0 || up::HighWord(d1) != 0 ||
-          !std::isfinite(base) || base <= 1.0f || !MulOk(S, d, &table))
+      if (S == 0 || d == 0 || d % 2 != 0 || !FiniteImmediate(d1) ||
+          base <= 1.0f || !MulOk(S, d, &table))
         return Fail();
       if (!RefOk(ins.in[0], table, true)) return Fail();
       return Disjoint();

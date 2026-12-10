@@ -202,7 +202,21 @@ class ReaderTest(unittest.TestCase):
              "plan header val_frac is not a finite value in its range"),
             (good, dict(split_seed=5),
              "plan carries split fields without the split flag"),
-            (good, dict(data_flags=2), "plan pins a corpus without its hash"))
+            (good, dict(data_flags=2), "plan pins a corpus without its hash"),
+            # VerifyPlanContract's own rule, after PlanHeaderViolation's: the
+            # schedule and optimizer words each name an enumerator. An
+            # unknown schedule would otherwise train at a constant rate.
+            (good, dict(lr_schedule=2),
+             "plan header lr_schedule 2 is not a known schedule"),
+            (good, dict(lr_schedule=0xFFFFFFFF),
+             "plan header lr_schedule 4294967295 is not a known schedule"),
+            (good, dict(optimizer_kind=2),
+             "plan header optimizer_kind 2 is not a known optimizer"),
+            # Both broken: the header rules come first, then the schedule.
+            (good, dict(lr=0.0, lr_schedule=2),
+             "plan header lr is not a finite value in its range"),
+            (good, dict(lr_schedule=2, optimizer_kind=2),
+             "plan header lr_schedule 2 is not a known schedule"))
         for base, fields, message in cases:
             with self.subTest(**{k: repr(v) for k, v in fields.items()}):
                 with self.assertRaisesRegex(fx.PlanError, re.escape(message)):
@@ -213,6 +227,9 @@ class ReaderTest(unittest.TestCase):
         # than the persistent segment (the engine copies it over zeros).
         fx.Plan(with_header(good, rodata_size=0, rodata_offset=rodata + 4))
         fx.Plan(with_header(good, label_kind=0, label_ref=r | 3))
+        for known in (0, 1):  # every enumerator of either word
+            fx.Plan(with_header(good, lr_schedule=known))
+            fx.Plan(with_header(good, optimizer_kind=known))
         self.assertNotEqual(rodata % fx.formats.RODATA_ALIGNMENT, 0)
         short = fx.Plan(with_header(assemble(64, persistent=b"\7" * 8),
                                     persistent_size=16))
@@ -253,6 +270,23 @@ class ReaderTest(unittest.TestCase):
         for alpha in (bits(nan), bits(float("inf")), bits(2.0) | 1 << 32):
             with self.assertRaisesRegex(fx.PlanError, "accumulating GEMM"):
                 plan(acc(alpha))
+
+        # The standalone scale's alpha (in[2]) and the fill's value (in[1]):
+        # finite, the high word zero; zero is a value, the null ref is not.
+        def scale(alpha):
+            return (9, 0, (0, 16, alpha, N), (4, 0, 0))
+
+        def fill(value):
+            return (19, 0, (0, value, N, N), (4, 0, 0))
+        for ok in (bits(2.0), bits(-0.5), bits(0.0), bits(0.0) | 1 << 31):
+            plan(scale(ok))
+            plan(fill(ok))
+        for bad in (bits(nan), bits(float("inf")), bits(float("-inf")),
+                    bits(2.0) | 1 << 40, N):
+            with self.assertRaisesRegex(fx.PlanError, "scale alpha"):
+                plan(scale(bad))
+            with self.assertRaisesRegex(fx.PlanError, "fill value"):
+                plan(fill(bad))
 
         # The rotary base: the rope forward and backward carry it in
         # out[2], the angle table in out[1].
@@ -1111,6 +1145,11 @@ MATRIX = [
     ("dec_moments_int8_global_accum", "decoder.smf", "decoder_corpus.sds", 12,
      ["--moments", "int8", "--clip-mode", "global", "--clip-norm", "0.05",
       "--grad-accum", "2", "--lora-rank", "4"]),
+    # The adapter-only package (plan v21): every frozen weight is a source
+    # ref, so the train, step and merge programs read the model file too.
+    ("mlp_adapter_only", "mlp.smf", "class.sds", 8, ["--adapter-only"]),
+    ("dec_adapter_only_accum", "decoder.smf", "decoder_corpus.sds", 12,
+     ["--adapter-only", "--grad-accum", "2", "--lora-rank", "4"]),
 ]
 # Opcodes no seeml-update-compile invocation produces today: kNop is a
 # placeholder, kCopy a utility no pass selects, and kReduceRows the bias
@@ -1321,6 +1360,57 @@ class DifferentialSuite(unittest.TestCase):
                       for line in report["failures"]}
             self.assertEqual(blamed, {fx.OPCODES[opcode]})
 
+    def test_the_oracle_has_teeth_on_an_integer_output(self):
+        """A document-start table is integers: a wrong start is a
+        disagreement at any tolerance, blamed on the opcode that wrote it.
+        The mutant reads another separator id, so its starts are wrong
+        whichever way the interpreter stores them."""
+        def another_separator(m, x, ins, step):
+            out = (ins.out[0], ins.out[1] + 1) + tuple(ins.out[2:])
+            original(m, x, fx.Instruction(ins.opcode, ins.flags, ins.src,
+                                          out, ins.imm), step)
+        original = fx.INTERPRETER[55]
+        fx.INTERPRETER[55] = another_separator
+        try:
+            status, report, _ = self.diff("dec_segment")
+        finally:
+            fx.INTERPRETER[55] = original
+        self.assertEqual(status, 1)
+        self.assertFalse(report["agrees"])
+        blamed = {re.search(r"#\d+ (\S+)", line).group(1)
+                  for line in report["failures"]}
+        self.assertEqual(blamed, {fx.OPCODES[55]})
+
+    def test_a_tail_operand_in_the_source_model_is_weighted(self):
+        """The loader's closing rule for the eval tail (ScanEvalTail): the
+        engine reads a tail's operands through the arena and rodata alone,
+        so a loss with an operand in the source model is weighted. This
+        interpreter could read it — and would then score another set than
+        the device — so it names the tail as the loader does."""
+        for name, kind in (("mlp_xent_adamw", "xent"),
+                           ("dec_masked", "xent_masked"),
+                           ("mlp_mse_sgd", "mse")):
+            with self.subTest(plan=name):
+                plan = fx.Plan.load(self.plans[name][0])
+                ex = fx.Executor(plan, fx.NumpyBackend("float64"))
+                tail = ex._eval_tail()
+                self.assertEqual(tail[0], kind)
+                if kind != "mse":
+                    self.assertIsNotNone(tail[4])  # the logits are named
+                program = plan.sections["eval"]
+                at = max(i for i, ins in enumerate(program)
+                         if ins.opcode in (11, 13, 51))
+                loss = program[at]
+                for slot in (0, 1):  # logits / labels, or pred / target
+                    src = list(loss.src)
+                    src[slot] = fx.SOURCE_BIT | 64
+                    program[at] = fx.Instruction(loss.opcode, loss.flags,
+                                                 tuple(src), loss.out,
+                                                 loss.imm)
+                    self.assertEqual(ex._eval_tail(), ("weighted",))
+                program[at] = loss
+                self.assertEqual(ex._eval_tail(), tail)
+
     def test_float32_backends_agree_too(self):
         for backend in ("numpy32", "torch", "mlx"):
             try:
@@ -1386,7 +1476,10 @@ class DifferentialSuite(unittest.TestCase):
         base = ["--plan", plan, "--section", "merge", "--arena-in", arena]
         self.assertEqual(probe(*base, "--arena-out", out)[0], 0)
         self.assertTrue(os.path.isfile(out))
-        self.assertFalse(os.path.exists(out + ".tmp"))  # staged, then renamed
+        # Staged, then renamed: the sidecar (arena.out.tmp.<pid>.<n>) is
+        # gone, whatever name it was given.
+        self.assertEqual([name for name in os.listdir(work)
+                          if name.startswith("arena.out.")], [])
         done = subprocess.run([PROBE, *base, "--arena-out", out, "--profile",
                                "2"], stdout=subprocess.PIPE, text=True,
                               stderr=subprocess.DEVNULL, check=True)

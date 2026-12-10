@@ -101,6 +101,7 @@
 
 #include "runtime/loader/contract.h"
 #include "runtime/executor/backend.h"
+#include "runtime/storage/durable_io.h"
 #include "runtime/verifier/plan_validator.h"
 #include "source/identity/hash.h"
 #include "source/identity/version.h"
@@ -333,27 +334,27 @@ struct Options {
 }
 
 /// A file written beside its destination and renamed into place by
-/// Commit(); destroyed uncommitted, it removes what it staged.
+/// Commit(); destroyed uncommitted, it removes what it staged. The staging
+/// file is the storage role's sidecar: a new file under a name of its own,
+/// so nothing found beside the destination is written through or removed.
 class StagedFile {
  public:
   explicit StagedFile(const fs::path& destination)
-      : destination_(destination), staging_(destination) {
-    staging_ += ".tmp";
-    stream_.open(staging_, std::ios::binary | std::ios::trunc);
-  }
+      : destination_(destination),
+        stream_(rt::OpenSidecarStream(destination.string(), &staging_)),
+        ok_(stream_ != nullptr) {}
   ~StagedFile() {
-    if (committed_) return;
-    stream_.close();
+    if (stream_) std::fclose(stream_);
+    if (committed_ || staging_.empty()) return;
     std::error_code ec;
     fs::remove(staging_, ec);
   }
   StagedFile(const StagedFile&) = delete;
   StagedFile& operator=(const StagedFile&) = delete;
 
-  bool ok() const { return static_cast<bool>(stream_); }
+  bool ok() const { return ok_; }
   void Write(const void* data, size_t bytes) {
-    stream_.write(static_cast<const char*>(data),
-                  static_cast<std::streamsize>(bytes));
+    if (ok_ && bytes != 0) ok_ = std::fwrite(data, 1, bytes, stream_) == bytes;
   }
   template <typename T>
   void Put(T value) {
@@ -361,8 +362,10 @@ class StagedFile {
   }
   /// Flushes, closes and renames; false if any byte failed to land.
   [[nodiscard]] bool Commit() {
-    stream_.close();
-    if (stream_.fail()) return false;
+    if (!stream_) return false;
+    const bool closed = std::fclose(stream_) == 0;
+    stream_ = nullptr;
+    if (!closed || !ok_) return false;
     std::error_code ec;
     fs::rename(staging_, destination_, ec);
     committed_ = !ec;
@@ -370,8 +373,10 @@ class StagedFile {
   }
 
  private:
-  fs::path destination_, staging_;
-  std::ofstream stream_;
+  fs::path destination_;
+  std::string staging_;
+  std::FILE* stream_;
+  bool ok_;
   bool committed_ = false;
 };
 
@@ -448,11 +453,13 @@ std::string LoadProgram(const std::vector<uint8_t>& plan,
   out->instructions.resize(static_cast<size_t>(count));
   if (count) std::memcpy(out->instructions.data(), plan.data() + off, bytes);
 
+  // The executor contract above decided, program by program, where a
+  // source ref may stand; this pass only recovers the extents it proved.
   out->extents.reserve(out->instructions.size());
   for (size_t i = 0; i < out->instructions.size(); ++i) {
     auto e = rt::DescribeInstruction(out->instructions[i], h.arena_size,
                                      h.rodata_size, h.version,
-                                     /*allow_source=*/section == "eval");
+                                     /*allow_source=*/true);
     if (!e) return "instruction " + std::to_string(i) + ": " + e.error();
     out->extents.push_back(*e);
   }

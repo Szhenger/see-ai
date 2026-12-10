@@ -47,6 +47,7 @@ TrainingFootprint& TrainingFootprint::operator+=(const TrainingFootprint& o) {
   probs_cache_bytes = SatAdd(probs_cache_bytes, o.probs_cache_bytes);
   attention_stats_bytes =
       SatAdd(attention_stats_bytes, o.attention_stats_bytes);
+  unread_cache_bytes = SatAdd(unread_cache_bytes, o.unread_cache_bytes);
   return *this;
 }
 
@@ -63,6 +64,7 @@ using sema::AdaptedWeights;
 struct FootprintWalk {
   const SmfModel& model;
   const bool sum_activations;
+  const bool tiled;  // the attention family the peak walk charges
   const uint64_t rows;
   TrainingFootprint fp{};
   uint64_t peak_activation = 0;
@@ -94,14 +96,20 @@ struct FootprintWalk {
 };
 
 void FootprintWalk::SeedTensors() {
-  // Frozen weights: one resident copy each (they at least fill rodata).
+  // Frozen weights: one resident copy of each constant some op names.
+  // Rodata packs those and no others, so a constant nothing reads is in
+  // neither the plan nor the bound.
   // Track each tensor's last dimension as its "width" to seed propagation;
   // the reader has already validated dims, so widths are positive (or the
   // dynamic batch dim, which never appears last).
+  std::unordered_set<std::string_view> named;
+  for (const SmfOp& op : model.ops)
+    named.insert(op.inputs.begin(), op.inputs.end());
   tensors.reserve(model.tensors.size());
   for (const SmfTensor& t : model.tensors) {
     tensors[t.name] = &t;
-    if (t.is_const) fp.weight_bytes = SatAdd(fp.weight_bytes, t.byte_size);
+    if (t.is_const && named.contains(t.name))
+      fp.weight_bytes = SatAdd(fp.weight_bytes, t.byte_size);
     if (!t.dims.empty() && t.dims.back() > 0)
       width[t.name] = static_cast<uint64_t>(t.dims.back());
     // Row seed: a constant tensor keeps its declared row count (the parser
@@ -192,22 +200,24 @@ void FootprintWalk::ChargeSideCaches(const SmfOp& op, uint64_t r,
   // the dominant transformer activation. heads/seq_len of zero mean
   // an invalid model the parser will reject; contribute nothing here
   // so the estimate stays a lower bound.
-  // It is counted on its own (probs_cache_bytes) in the summing
-  // walk — the training footprint, where the compiler decides
-  // whether to keep it — and as an activation at the peak walk (a
-  // frozen forward never holds it past the op).
-  if (op.kind == SmfOpKind::kAttention && op.attr0 > 0 && model.seq_len > 0 &&
-      backward_runs) {
+  // The tiled family holds kAttnStatsWidth floats per query row in its
+  // place. Where the backward reads the cache, the training footprint
+  // counts each on its own, for the compiler to decide between. Where
+  // none does — a frozen forward, or an attention no gradient reaches —
+  // it dies at the op: the peak walk charges the one its family holds as
+  // an activation, and the caches are summed apart, for that decision.
+  if (op.kind == SmfOpKind::kAttention && op.attr0 > 0 && model.seq_len > 0) {
     const uint64_t rows_heads = SatMul(r, op.attr0);
     const uint64_t cache =
         SatMul(SatMul(rows_heads, model.seq_len), sizeof(float));
-    if (sum_activations) {
+    const uint64_t stats =
+        SatMul(SatMul(rows_heads, kAttnStatsWidth), sizeof(float));
+    if (sum_activations && backward_runs) {
       fp.probs_cache_bytes = SatAdd(fp.probs_cache_bytes, cache);
-      fp.attention_stats_bytes =
-          SatAdd(fp.attention_stats_bytes,
-                 SatMul(SatMul(rows_heads, kAttnStatsWidth), sizeof(float)));
+      fp.attention_stats_bytes = SatAdd(fp.attention_stats_bytes, stats);
     } else {
-      Charge(cache);
+      fp.unread_cache_bytes = SatAdd(fp.unread_cache_bytes, cache);
+      if (!sum_activations) Charge(tiled ? stats : cache);
     }
   }
 }
@@ -293,13 +303,14 @@ void FootprintWalk::WalkForward() {
 /// when it begins — sum them) or the frozen-forward model (no backward
 /// consumes anything, so transients die at their single reader and the
 /// arena binder reuses their slots — the honest lower bound is the single
-/// widest live term). `adapted` names the weights LoRA adapts (the
-/// training walk alone reads it).
+/// widest live term, under the attention family `tiled` names). `adapted`
+/// names the weights LoRA adapts (the training walk alone reads it).
 TrainingFootprint EstimateFootprintImpl(
-    const SmfModel& model, int64_t batch, bool sum_activations,
+    const SmfModel& model, int64_t batch, bool sum_activations, bool tiled,
     const std::unordered_set<std::string_view>& adapted) {
   FootprintWalk walk{.model = model,
                      .sum_activations = sum_activations,
+                     .tiled = tiled,
                      .rows = batch > 0 ? static_cast<uint64_t>(batch) : 0};
   walk.SeedTensors();
   if (sum_activations) walk.MarkBackwardReads(adapted);
@@ -314,12 +325,15 @@ TrainingFootprint EstimateTrainingFootprint(
     const SmfModel& model, int64_t batch,
     std::span<const std::string> target_filters) {
   return EstimateFootprintImpl(model, batch, /*sum_activations=*/true,
+                               /*tiled=*/false,
                                AdaptedWeights(model, target_filters));
 }
 
 TrainingFootprint EstimateFrozenForwardFootprint(const SmfModel& model,
-                                                 int64_t batch) {
-  return EstimateFootprintImpl(model, batch, /*sum_activations=*/false, {});
+                                                 int64_t batch,
+                                                 AttentionKind attention) {
+  return EstimateFootprintImpl(model, batch, /*sum_activations=*/false,
+                               attention == AttentionKind::kTiled, {});
 }
 
 uint64_t EstimateLoraDeltaBytes(const SmfModel& model,

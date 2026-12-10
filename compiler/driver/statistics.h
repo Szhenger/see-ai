@@ -38,7 +38,7 @@ struct IngressorFacts {
 
 struct TopologyFacts {
   // What the verification walk learned about the graph.
-  uint64_t vocabulary = 0;        // rows of the embedding table; 0 = none
+  uint64_t vocabulary = 0;        // rows of the narrowest embedding table
   uint64_t activations = 0;       // forward values computation emits
   uint64_t activation_bytes = 0;  // their f32 bytes at the compiled batch
   uint64_t embedding_ops = 0;

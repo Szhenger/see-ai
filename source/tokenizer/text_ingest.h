@@ -57,7 +57,10 @@ struct IngestOptions {
 /// prompt / response pair (S3 #149) the pipeline renders through the ChatML
 /// template — `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n`
 /// then `{response}<|im_end|>\n` — with the response side's ids the only
-/// targets. The section must name both markers as special tokens.
+/// targets. The section must name both markers as special tokens. A
+/// document with nothing to learn from is dropped as degenerate: a plain
+/// one that encodes to no ids, and a pair whose sanitized response encodes
+/// to none (the end marker would be its only target).
 struct Document {
   std::string text;      // the plain text, or the prompt
   std::string response;  // the response (chat documents)
@@ -73,7 +76,7 @@ struct SanitizeCounts {
 
 struct DropRecord {
   uint64_t index = 0;  // the document's index in the input
-  std::string reason;  // "empty", "duplicate of N", "degenerate"
+  std::string reason;  // "empty", "duplicate of N", "degenerate: ..."
 };
 
 /// The manifest: what came in, what was kept, and why not.
@@ -87,7 +90,7 @@ struct IngestManifest {
   uint64_t total_tokens = 0;   // positions in the records (windows x S)
   uint64_t dropped_empty = 0;
   uint64_t dropped_duplicate = 0;
-  uint64_t dropped_degenerate = 0;  // fewer than two ids: no target
+  uint64_t dropped_degenerate = 0;  // no ids, or no response ids (Document)
   SanitizeCounts sanitized;         // summed over the documents
   uint64_t tokens = 0;              // ids after packing's joins
   uint64_t windows = 0;             // records written

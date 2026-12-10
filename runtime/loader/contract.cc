@@ -47,6 +47,20 @@ std::expected<void, std::string> VerifyPlanContract(
   // under its own unit.
   if (auto why = up::PlanHeaderViolation(header, plan_size))
     return diag::executing::Error(*why);
+  // The header's enums: the engine compares the schedule against the one
+  // value it knows and would train an unknown one at a constant rate, so a
+  // word outside either enum is corruption, refused by name.
+  if (header.lr_schedule != static_cast<uint32_t>(up::LrSchedule::kConstant) &&
+      header.lr_schedule !=
+          static_cast<uint32_t>(up::LrSchedule::kCosineWithWarmup))
+    return diag::executing::Error("plan header lr_schedule " +
+                                  std::to_string(header.lr_schedule) +
+                                  " is not a known schedule");
+  if (header.optimizer_kind != static_cast<uint32_t>(up::OptimizerKind::kSgd) &&
+      header.optimizer_kind != static_cast<uint32_t>(up::OptimizerKind::kAdamW))
+    return diag::executing::Error("plan header optimizer_kind " +
+                                  std::to_string(header.optimizer_kind) +
+                                  " is not a known optimizer");
   return {};
 }
 

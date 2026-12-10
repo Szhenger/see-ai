@@ -16,9 +16,11 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(REPO, "tool"))
@@ -402,6 +404,257 @@ class SynthTest(unittest.TestCase):
             self.assertEqual(fr.SHAPES["dec_wide"], {
                 "vocab": 4096, "hidden": 512, "ffn": 1024, "layers": 4,
                 "heads": 8, "seq": 256})
+
+
+class LossRuleTest(unittest.TestCase):
+    """Rule 5 needs a number from every row it compares."""
+    NAN = [float("nan"), float("nan")]
+
+    def test_a_nan_step0_loss_is_a_refusal_naming_the_row(self):
+        later = fr.parity_problems([a_row("torch.compile", "f32"),
+                                    a_row("SeeML", "f32", val_loss=self.NAN)])
+        self.assertEqual(len(later), 1, later)
+        self.assertIn("SeeML / gpu / f32", later[0])
+        self.assertIn("step-0 validation loss is nan", later[0])
+        # A NaN on the first row is not the base the others answer to: the
+        # rows that carry a number are compared with each other.
+        base = fr.parity_problems([
+            a_row("torch.compile", "f32", val_loss=self.NAN),
+            a_row("MLX-LM LoRA", "bf16", val_loss=[1.0, 1.0]),
+            a_row("SeeML", "f32", val_loss=[4.0, 4.0])])
+        self.assertEqual(len(base), 2, base)
+        self.assertIn("torch.compile / gpu / f32: step-0 validation loss "
+                      "is nan", base[0])
+        self.assertIn("SeeML / gpu / f32: step-0 validation loss 4.0000 vs "
+                      "MLX-LM LoRA's 1.0000", base[1])
+        # The runner writes a non-finite loss as JSON null.
+        null = fr.parity_problems([a_row("torch.compile", "f32"),
+                                   a_row("SeeML", "f32",
+                                         val_loss=[None, None])])
+        self.assertEqual(len(null), 1, null)
+        self.assertIn("step-0 validation loss is None", null[0])
+        # An int8 row's loss is exempt from the comparison, not from being
+        # a number.
+        self.assertEqual(len(fr.parity_problems([
+            a_row("torch.compile", "f32"),
+            a_row("SeeML", "f32 math, int8 base", val_loss=self.NAN)])), 1)
+
+    def test_a_skip_eval_row_is_excluded_and_said_to_be(self):
+        rows = [a_row("torch.compile", "f32", val_loss=self.NAN,
+                      skip_eval=True),
+                a_row("MLX-LM LoRA", "bf16"),
+                a_row("SeeML", "f32", val_loss=[4.5800, 4.0])]
+        self.assertEqual(fr.parity_problems(rows), [])
+        notes = fr.loss_rule_exclusions(rows)
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("torch.compile / gpu / f32", notes[0])
+        self.assertIn("excluded from the step-0 loss rule", notes[0])
+        # Excluded, so not the base: the other rows still answer to each
+        # other.
+        rows[2]["val_loss"] = [1.0, 1.0]
+        self.assertEqual(len(fr.parity_problems(rows)), 1)
+        with tempfile.TemporaryDirectory() as d:
+            rep = os.path.join(d, "report.json")
+            rows[2]["val_loss"] = [4.5800, 4.0]
+            with open(rep, "w") as f:
+                json.dump({"schema": fr.REPORT_SCHEMA, "rows": rows}, f)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(fr.main(["check", rep]), 0)
+            self.assertIn("NOTE torch.compile / gpu / f32", out.getvalue())
+
+
+RUNNER = r"""#!/bin/sh
+# A model_update that trains nothing: it logs the thread count it was
+# handed and writes the report a run of --steps steps would.
+echo "$SEEML_THREADS" >> "$(dirname "$0")/threads.log"
+while [ $# -gt 0 ]; do
+  case "$1" in --report) report="$2";; --steps) steps="$2";; esac
+  shift
+done
+case "$steps" in 2) clock=100.0;; 6) clock=104.0;; *) clock=102.0;; esac
+runtime='"runtime": {"measured_step_ms": '$clock'},'
+[ -e "$(dirname "$0")/no_clock" ] && runtime=
+loss='[2.0, 1.0]'
+[ -e "$(dirname "$0")/null_loss" ] && loss='[null, null]'
+echo "{$runtime \"validation_loss\": $loss}" > "$report"
+"""
+
+
+class SeemlRowTest(unittest.TestCase):
+    """cmd_seeml over a stub runner: which threads the runner is handed and
+    which clock the row's step_ms is, with no model and nothing timed —
+    each run's wall time is `self.wall(steps)`."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = self._tmp.name
+        self.pkg = os.path.join(self.dir, "pkg")
+        os.makedirs(self.pkg)
+        runner = os.path.join(self.pkg, "model_update")
+        with open(runner, "w") as f:
+            f.write(RUNNER)
+        os.chmod(runner, 0o755)
+        with open(os.path.join(self.pkg, "report.json"), "w") as f:
+            json.dump({"effective_batch": 512, "quantized_base": False,
+                       "bf16_base": False, "seeml_version": "test",
+                       "plan_version": 27, "plan_hash": "0", "adapters": [],
+                       "arena_bytes": 0, "plan_bytes": 0}, f)
+        self.data = os.path.join(self.dir, "corpus.sds")
+        with open(self.data, "wb") as f:
+            f.write(b"\0" * 64)
+        saved = os.environ.pop("SEEML_THREADS", None)
+        if saved is not None:
+            self.addCleanup(os.environ.__setitem__, "SEEML_THREADS", saved)
+        self.addCleanup(os.environ.pop, "SEEML_THREADS", None)
+        self.wall = lambda steps: 1.0 + 0.2 * steps  # a 200 ms slope
+
+        def timed(cmd, env=None):
+            done = subprocess.run(cmd, env=dict(os.environ, **(env or {})),
+                                  capture_output=True, text=True)
+            steps = int(cmd[cmd.index("--steps") + 1])
+            return done.returncode, done.stdout + done.stderr, self.wall(steps), 0
+        patch = mock.patch.object(fr, "_timed", timed)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def row(self, *extra):
+        """(the row, what the harness printed, the thread counts the runner
+        was handed) of one `seeml` invocation: lo 2, hi 6, quality 9."""
+        log = os.path.join(self.pkg, "threads.log")
+        if os.path.exists(log):
+            os.remove(log)
+        rep = os.path.join(self.dir, "row.json")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(fr.main(
+                ["seeml", "--package", self.pkg, "--model", "m.smf", "--data",
+                 self.data, "--lo", "2", "--hi", "6", "--repeats", "1",
+                 "--quality-steps", "9", "--report", rep, *extra]), 0)
+        with open(rep) as f, open(log) as seen:
+            return json.load(f), out.getvalue(), set(seen.read().split())
+
+    def test_an_explicit_threads_wins_and_the_environment_is_the_default(self):
+        os.environ["SEEML_THREADS"] = "3"
+        row, _, seen = self.row()
+        self.assertEqual((row["threads"], seen), (3, {"3"}))
+        row, _, seen = self.row("--threads", "2")
+        self.assertEqual((row["threads"], seen), (2, {"2"}))
+        del os.environ["SEEML_THREADS"]
+        row, _, seen = self.row()
+        self.assertEqual((row["threads"], seen),
+                         (os.cpu_count(), {str(os.cpu_count())}))
+        # The torch row resolves the same way.
+        torch_args = fr.build_parser().parse_args(
+            ["torch", "--model-dir", "m", "--corpus", "c", "--report", "r"])
+        os.environ["SEEML_THREADS"] = "3"
+        self.assertEqual(fr.resolve_threads(torch_args.threads), 3)
+        torch_args = fr.build_parser().parse_args(
+            ["torch", "--model-dir", "m", "--corpus", "c", "--report", "r",
+             "--threads", "2"])
+        self.assertEqual(fr.resolve_threads(torch_args.threads), 2)
+        # A count is a positive integer. The runner reads any other value
+        # as "every core" and torch refuses it, so a zero on the row would
+        # name a width neither system ran at: refused, flag or environment.
+        for env in ("many", "0", "-2"):
+            os.environ["SEEML_THREADS"] = env
+            with self.assertRaises(SystemExit) as refused:
+                fr.resolve_threads(None)
+            self.assertIn(f"SEEML_THREADS={env!r} is not a thread count",
+                          str(refused.exception))
+            self.assertEqual(fr.resolve_threads(2), 2)  # the flag still wins
+        for asked in (0, -2):
+            with self.assertRaises(SystemExit) as refused:
+                fr.resolve_threads(asked)
+            self.assertIn(f"--threads {asked} is not a thread count",
+                          str(refused.exception))
+
+    def test_a_null_loss_reaches_the_parity_check_not_a_traceback(self):
+        # The runner writes a non-finite loss as JSON null. The row's own
+        # summary line used to format it as a float and die after the row
+        # was written, so `matrix` saw a failed row and never reached the
+        # parity check that refuses the row by name.
+        with open(os.path.join(self.pkg, "null_loss"), "w"):
+            pass
+        row, said, _ = self.row()
+        self.assertEqual(row["val_loss"], [None, None])
+        self.assertIn("val not finite -> not finite", said)
+        problems = fr.parity_problems([row])
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("SeeML / cpu / f32: step-0 validation loss is None",
+                      problems[0])
+
+    def test_the_step_is_the_runners_own_clock(self):
+        # The runs report 100, 104 and 102 ms on their own clocks while
+        # their wall times differ by 200 ms a step: the slope is recorded
+        # and said to disagree, and it does not set step_ms.
+        row, said, _ = self.row()
+        self.assertEqual(row["step_ms"], 102.0)
+        self.assertEqual(row["step_ms_source"], "runner clock")
+        self.assertEqual(row["step_ms_clock"], [100.0, 104.0, 102.0])
+        self.assertAlmostEqual(row["tokens_per_s"], 512 / 0.102)
+        self.assertAlmostEqual(row["it_per_s"], 1 / 0.102)
+        self.assertAlmostEqual(row["step_ms_slope"], 200.0)
+        self.assertFalse(row["suspect"])
+        self.assertIn("NOTE the steps-regression slope (200.0 ms) and the "
+                      "runner's step clock (102.0 ms)", said)
+        self.assertEqual(fr.parity_problems([row]), [])
+        # Within 10 % the two agree and nothing is said.
+        self.wall = lambda steps: 1.0 + 0.1 * steps
+        row, said, _ = self.row()
+        self.assertEqual(row["step_ms"], 102.0)
+        self.assertAlmostEqual(row["step_ms_slope"], 100.0)
+        self.assertNotIn("NOTE", said)
+        # A slope that is not positive is the cross-check's finding, not
+        # the row's: the clock still measured the steps.
+        self.wall = lambda steps: 5.0 - 0.1 * steps
+        row, said, _ = self.row()
+        self.assertEqual(row["step_ms"], 102.0)
+        self.assertFalse(row["suspect"])
+        self.assertIn("NOTE the steps-regression slope (-100.0 ms)", said)
+
+    def test_a_runner_without_a_step_clock_is_timed_by_the_slope(self):
+        with open(os.path.join(self.pkg, "no_clock"), "w"):
+            pass
+        row, said, _ = self.row()
+        self.assertEqual(row["step_ms_source"], "steps-regression")
+        self.assertAlmostEqual(row["step_ms"], 200.0)
+        self.assertEqual(row["step_ms"], row["step_ms_slope"])
+        self.assertEqual(row["step_ms_clock"], [])
+        self.assertFalse(row["suspect"])
+        self.assertNotIn("NOTE", said)
+        self.wall = lambda steps: 5.0 - 0.1 * steps
+        row, said, _ = self.row()
+        self.assertTrue(row["suspect"])
+        self.assertIn("WARNING the steps-regression slope is not positive",
+                      said)
+
+    def test_a_run_with_no_slope_is_refused_before_anything_runs(self):
+        # No repeat, or one step count for both ends, leaves the slope
+        # nothing to be taken from: a usage refusal, where the median of no
+        # slopes (or a division by zero steps) was a traceback after the
+        # runs had been paid for.
+        base = ["seeml", "--package", self.pkg, "--model", "m.smf", "--data",
+                self.data, "--report", os.path.join(self.dir, "row.json")]
+        for extra in (["--repeats", "0"], ["--lo", "6", "--hi", "6"]):
+            with self.subTest(extra=extra):
+                with self.assertRaises(SystemExit) as refused:
+                    fr.main(base + extra)
+                self.assertIn("gives no steps-regression slope",
+                              str(refused.exception))
+                self.assertFalse(os.path.exists(
+                    os.path.join(self.pkg, "threads.log")))  # nothing ran
+
+    def test_the_clocks_agreement_with_the_slope(self):
+        self.assertEqual(fr.runner_step_ms([
+            {"report": {"runtime": {"measured_step_ms": 228.0}}},
+            {"report": {"runtime": {"measured_step_ms": 230.0}}},
+            {"report": {"runtime": {}}}, {"report": {}}]), [228.0, 230.0])
+        self.assertTrue(fr.clocks_disagree(144.0, 228.0))
+        self.assertTrue(fr.clocks_disagree(481.0, 627.0))
+        self.assertFalse(fr.clocks_disagree(638.5, 627.0))
+        self.assertTrue(fr.clocks_disagree(-3.0, 627.0))
 
 
 class CliTest(unittest.TestCase):

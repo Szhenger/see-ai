@@ -199,9 +199,9 @@ lies to you.
 
 Saying so is half of it; the other half is that something reads what was
 said. The step after the suites greps the skips on the macOS cell and
-fails on any but the one this runner is known to take — the relaxed-GEMM
-test, whose kernels need a Metal 4 tensor-op library the runner's
-paravirtual GPU does not have. An image that lost its Metal device
+fails on any but the one reason this runner is known to skip for — the
+relaxed-GEMM tests, whose kernels need a Metal 4 tensor-op library the
+runner's paravirtual GPU does not have. An image that lost its Metal device
 altogether would otherwise turn the whole Metal suite into counted skips
 under a green check (review 2026-11-25).
 
@@ -472,7 +472,9 @@ and from the checked-in seeds, every night. The corpus is saved by a step
 of its own that runs whether the job passed, failed or was cancelled, and
 the fuzz step has a time limit below the job's with a 25-second limit a
 unit: a slow unit ends the job **failed**, with the unit uploaded, instead
-of cancelled with nothing (five nights were lost that way, #207).
+of cancelled with nothing (five nights were lost that way, #207). The
+night's run answers to the same reach gate as 3.4's: the ten named
+functions must show non-zero hits, or the job fails.
 Coverage compounds. This is the difference between poking at a lock for
 90 seconds and hiring someone to pick it a little further every night.
 

@@ -14,7 +14,9 @@
 // training. Before any SIR is built, the ingested model is walked to compute
 // a conservative LOWER BOUND on the bytes training must keep resident:
 //
-//   weight_bytes      one copy of every frozen constant tensor (rodata)
+//   weight_bytes      one copy of every frozen constant tensor an op reads
+//                     (rodata packs those; a constant no op names is not
+//                     in the plan)
 //   activation_bytes  the forward values the backward READS, at the compiled
 //                     batch size — the inputs of the adapted products,
 //                     attention's operands, the inputs of the norms and
@@ -44,7 +46,7 @@
 namespace seeml::update {
 
 struct TrainingFootprint {
-  uint64_t weight_bytes = 0;      // frozen const tensors, one resident copy
+  uint64_t weight_bytes = 0;      // frozen const tensors an op reads, once
   uint64_t activation_bytes = 0;  // forward activations at the given batch
   // The merged LoRA deltas (E2, #81 — audit finding #8): one full-size f32
   // image of every adapted weight, pinned in the arena above the training
@@ -59,6 +61,11 @@ struct TrainingFootprint {
   // floats per query row instead — and the choice is made on this number.
   uint64_t probs_cache_bytes = 0;
   uint64_t attention_stats_bytes = 0;  // what the tiled family holds instead
+  // The probability caches no backward reads, summed over their ops: a
+  // frozen forward's, and a trained model's attention no gradient reaches.
+  // Not part of the total — such a cache dies at its op — but one decision
+  // covers every attention op of the plan, so the decision weighs them.
+  uint64_t unread_cache_bytes = 0;
   // The subset of activation_bytes that rematerialization (F5 #133)
   // recomputes in the backward rather than keeps: not part of the total,
   // which is the plain plan's bound; the caller subtracts it from
@@ -107,9 +114,13 @@ uint64_t EstimateMomentBytes(const SmfModel& model,
 /// reader and the arena binder reuses their slots — the honest lower bound
 /// charges the single widest live term instead of the sum (which over-counts
 /// a deep teacher by more than an order of magnitude and could refuse a
-/// provably feasible compile).
+/// provably feasible compile). `attention` is the family the plan runs
+/// (kTiled; anything else counts as cached): a tiled attention op holds a
+/// stats row where a cached one holds the probability matrix, in a frozen
+/// forward as in training, and the peak is taken over what is held.
 TrainingFootprint EstimateFrozenForwardFootprint(const SmfModel& model,
-                                                 int64_t batch);
+                                                 int64_t batch,
+                                                 AttentionKind attention);
 
 /// Physical memory of this host in bytes; 0 when undetectable.
 uint64_t DetectLocalMemoryBytes();

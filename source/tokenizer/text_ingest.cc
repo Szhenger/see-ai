@@ -322,6 +322,11 @@ std::expected<IngestResult, std::string> Ingest(
     return std::unexpected(
         "ingest: the tokenizer names no EOS token, which joining documents "
         "needs");
+  // What closes a rendered response, and the ids it encodes to. A special
+  // token is a piece of its own, so these ids are the same after any
+  // response — and all that follows the prompt when the response has none.
+  const std::string response_end = std::string(kImEnd) + "\n";
+  size_t response_end_ids = 0;
   bool any_chat = false;
   for (const Document& d : documents) any_chat |= d.chat;
   if (any_chat) {
@@ -340,6 +345,10 @@ std::expected<IngestResult, std::string> Ingest(
           "ingest: prompt / response records are rendered through the ChatML "
           "template, whose markers <|im_start|> and <|im_end|> the tokenizer "
           "section does not name as special tokens");
+    std::vector<int32_t> end_ids;
+    if (auto ok = tokenizer.Encode(response_end, end_ids); !ok)
+      return std::unexpected("ingest: " + ok.error());
+    response_end_ids = end_ids.size();
   }
 
   IngestResult result;
@@ -400,10 +409,12 @@ std::expected<IngestResult, std::string> Ingest(
       const std::string prompt_side = std::string(kImStart) + "user\n" + clean +
                                       std::string(kImEnd) + "\n" +
                                       std::string(kImStart) + "assistant\n";
-      const std::string rendered =
-          prompt_side + clean_response + std::string(kImEnd) + "\n";
+      const std::string rendered = prompt_side + clean_response + response_end;
       prompt_ids = tokenizer.EncodeSplit(rendered, prompt_side.size(), doc_ids);
-      if (doc_ids.size() == prompt_ids) {
+      // Degenerate: the response — empty, or emptied by the sanitizer or
+      // the encoder — has no id of its own, so the end marker would be the
+      // record's only target.
+      if (doc_ids.size() - prompt_ids == response_end_ids) {
         ++m.dropped_degenerate;
         m.drops.push_back({d, "degenerate: no response ids"});
         continue;

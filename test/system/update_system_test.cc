@@ -202,7 +202,9 @@ void GradientCheck(const CompiledUpdate& compiled, UpdateEngine& engine,
       // that noise is absolute, and it is added to the relative bound, not
       // offered as an alternative to it.
       const double noise_floor = 1e-4;
-      if (std::fabs(numeric - analytic) >= noise_floor + tol * size)
+      // !(err < bound): a NaN gradient or loss fails the comparison it
+      // could never pass.
+      if (!(std::fabs(numeric - analytic) < noise_floor + tol * size))
         ADD_FAILURE("param " + p.id + "[" + std::to_string(i) + "]: analytic " +
                     std::to_string(analytic) + " vs numeric " +
                     std::to_string(numeric));
