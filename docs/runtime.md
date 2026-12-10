@@ -2,69 +2,55 @@
 
 ## A virtual machine, of all things
 
-Think back to how a CPU works: fetch an instruction, decode it, execute it, repeat. Now recall that nothing says the "machine" doing this must be hardware. A program that loops over instructions and dispatches on an opcode is a **virtual machine**, and you've used dozens without noticing — the Python interpreter is one, the JVM is another.
+Think back to how a CPU works: fetch an instruction, decode it, execute it, repeat. Nothing says the "machine" must be hardware. A program that loops over instructions and dispatches on an opcode is a **virtual machine**, and you've used dozens without noticing — the Python interpreter is one, the JVM is another.
 
-SeeAI's runtime (`runtime/`) is a virtual machine whose instruction set happens to be *training*. It is the zero-dependency half of the product: the code vendored into every emitted package and executed on the device. No framework, no allocator churn, no graph library — because the compiler ([compiler.md](compiler.md)) already decided everything. What remains on the device is deliberately boring: one allocation, one thread pool, three fixed instruction streams, and a dispatch loop.
+SeeAI's runtime (`runtime/`) is a virtual machine whose instruction set happens to be *training*. It is the zero-dependency half of the product: the code vendored into every emitted package and executed on the device. No framework, no graph library — the compiler ([compiler.md](compiler.md)) already decided everything. What remains is deliberately boring: one pre-planned arena, one thread pool, four fixed instruction streams, and a dispatch loop.
 
-But "boring" has to be *earned*. The runtime's real job, beyond executing, is refusing to execute anything it cannot first prove safe. Keep that lens as we go.
-
-```
-runtime/
-  host/         the package entry point: the generated runner, its flags and exit codes
-  loader/       plan load, the arena allocation and the load-time contracts
-  verifier/     load-time bounds proof of every instruction
-  pipeline/     corpus decode and pipelined batch staging
-  dispatcher/   the VM dispatch loop; orchestrates the update, verifies every boundary
-  executor/     the kernel library the dispatcher executes
-  gating/       the accept-or-refuse decision: the best state, patience, the loss windows
-  storage/      durable state — checkpoints, atomic commits
-  profiler/     the step split and the runtime screen model_update and seeml-bench share
-  diagnostics/  error handling, partitioned by process
-```
-
-The partition mirrors the compiler's — subsystems named for their role, façade headers where units split — with `dispatcher/` playing the driver's role: it owns the *process* and verifies every boundary it crosses.
+But "boring" has to be *earned*. The runtime's real job, beyond executing, is refusing to execute anything it cannot first prove safe. Keep that lens as we go. The sections follow the directories of `runtime/` ([its README](../runtime/README.md) has the map); the runner's flags and exit codes are in [usage.md](usage.md).
 
 ## The update process, end to end
 
 `UpdateEngine` (`runtime/dispatcher/update_engine.h`) runs the ML analog of an OS software update:
 
 ```
-Load    ──▶ header identity + integrity (magic, version, whole-plan hash)
-        ──▶ plan contract ──▶ decode ──▶ executor contract ──▶ one arena
+Load    ──▶ header identity + integrity (magic, version, the plan's seal)
+        ──▶ plan contract ──▶ decode ──▶ executor contract ──▶ the arena
 Train   ──▶ feeder contract ──▶ N steps of {stage batch → execute stream}
 Gate    ──▶ eval program before/after; no improvement → device untouched
 Merge   ──▶ merge program materializes each Δ = (α/r)·A@B
 Commit  ──▶ hash-checked source copy + deltas, fsync'd, atomically renamed
 ```
 
-Let's take each phase seriously.
+A plan carries **four programs**: *train*, *step* (the optimizer alone, under gradient accumulation), *eval* (forward and loss, no mutation) and *merge*. The **source model** is the `.smf` file the plan was compiled from: the commit patches a copy of it, and some plans read frozen weights straight from it.
 
 ## dispatcher/ — orchestration and verification
 
 ### Loading: paranoia as a protocol
 
-What could a hostile — or merely corrupted — plan file do to a naive loader? Claim a section that extends past the file. Claim instruction counts that overflow when multiplied by 64. Reference memory outside the arena. Contain an opcode from a future version. The load path treats every one of these as a first-class possibility:
+What could a hostile — or merely corrupted — plan file do to a naive loader? Claim a section that extends past the file. Claim counts that overflow when multiplied. Reference memory outside the arena. The load path (`runtime/loader/`) expects all of it:
 
-1. **Identity.** Check the magic and version; then recompute the FNV-1a hash of the whole blob (with the stored hash field zeroed) and compare. A single flipped bit anywhere in the plan fails this check. Cheap, and it converts "mysterious crash later" into "refused at load."
-2. **`VerifyPlanContract`.** Prove the header is self-consistent with the blob: no section-size multiplication overflows, every section lies within the file, the arena dominates its persistent segment and initial image, and the input/label/loss I/O slots lie inside the mutable arena. This *re-proves at load time what the compiler's driver promised at emit time* — the device does not extend trust across the air gap.
-3. **Decode**, then **`VerifyExecutorContract`.** Every operand of every instruction in all three programs is bounds-checked by the validator (next section), and every emit-table entry targets the arena. After this gate, `Execute()` dispatches the programs *blindly* — no per-instruction checks in the hot loop, because everything was proven once, up front.
-4. **One arena.** A single 64-byte-aligned allocation of the compile-time-computed size, zeroed, with the persistent segment's initial image copied in. This is the only allocation the engine ever makes.
+1. **Identity.** Check the magic and version, then recompute the plan's seal: `PlanSelfHash`, a chunked hash of the FNV-1a family over the whole blob with the seal field zeroed. A flipped bit is "refused at load," not "mysterious crash later." The seal is not cryptographic: it catches accident, not an adversary.
+2. **`VerifyPlanContract`.** The header must agree with the blob: no section size overflows, every section lies inside the file, the arena dominates its persistent segment, the I/O slots lie inside the arena, the optimizer hyperparameters are finite and in range, and the schedule and optimizer words name known enumerators. The device *re-proves what the compiler promised*.
+3. **Decode**, then **`VerifyExecutorContract`.** The validator (below) bounds-checks every operand of every instruction in all four programs. No program writes the staged input or label slot; optimizer steps and relaxed instructions appear only in the train and step programs; an int8 GEMM's column scales are finite and positive; every emit-table entry targets the arena. After this, `Execute()` dispatches *blindly*: everything was proven once.
+4. **The relaxed permit.** A plan with relaxed instructions loads only in the binary built for it (see the relaxed family).
+5. **The arena.** One zeroed allocation of the compiler-computed size, aligned to 16 KiB (`kArenaAlignment`) so a GPU can wrap it without a copy, seeded with the persistent segment's initial image. A size the host cannot hold is refused first.
 
-The engine also mirrors the compiler's outermost discipline: `Train` wraps `TrainImpl` exactly as the driver's `Compile` wraps `CompileImpl`, and any escaping error must be attributable to a unit registered in `diagnostics/` (`WellFormedDiagnostic`). Contract violations mean a corrupt or foreign artifact, or a misused subsystem, and report under the engine's own unit.
+The arena is the only memory the *plan* addresses, not the only allocation: the engine also holds the decoded programs, the gate's best-state copy, and the scratch some kernels own.
+
+A plan may be embedded in the binary, read into a buffer, or mapped copy-on-write (`LoadFromFileMapped`); the checks are the same, and a failed load leaves the previous plan usable.
 
 ### Training: the loop that is barely a loop
 
-Under gradient accumulation (a v9 plan with `grad_accum_steps = G > 1`) one optimizer step is `G` executions of the grad program — one micro-batch fed each — followed by one execution of the step program; the reported loss is the mean of the `G` micro-batch losses, the AdamW timestep and the learning-rate schedule advance once per optimizer step, and checkpoints (and the feeder replay on resume, which skips `steps × G × batch` rows) align to optimizer-step boundaries. With `G = 1` the grad program is the whole step and nothing below changes.
+Each optimizer step:
 
-Each step `s` (with `step_ = s + 1`, 1-indexed, because AdamW's bias correction needs a step number that starts at 1):
+1. Take the next batch from the feeder (staged *during* the previous step).
+2. Execute the train program: forward, loss, backward, clip, optimizer — one pass over a fixed stream.
+3. Read the loss from its arena slot and check `isfinite(loss)`. A NaN or infinity aborts the update at once — better than 900 more steps of garbage — and the model on disk is untouched. The loss kernels let a NaN probability propagate rather than clamp it away (except a NaN in a masked loss's *ignored* row, which surfaces a step later).
+4. Optionally log, evaluate, checkpoint.
 
-1. Ask the feeder for the next batch (which was staged *during* the previous step — see below).
-   The learning rate at each step is `EffectiveLr()`: linear warmup, then a cosine from the base rate to `lr·min_lr_factor` across the **run's horizon** — the steps this update trains, not the plan's compile-time budget (E8, #91). A fresh run of N steps anneals over N; the checkpoint (SEKP v4) records the horizon, so `--resume` with no step count trains exactly the remainder on the same schedule and commits the bits the uninterrupted run would have; an explicit count on resume stretches the schedule to cover it; `TrainOptions::horizon_steps` trains the head of a longer schedule deliberately. Until E8 the horizon was the compiled `default_steps` whatever the run did: a shorter run never annealed, a longer one idled at a floor that defaulted to zero, and a bare `--resume` ran a whole extra budget past it.
-2. `Execute(train_program)` — one pass over the fixed instruction stream is one full training step: forward, loss, backward, clip, optimizer.
-3. Read the loss from its known arena slot and check `isfinite(loss)`. A NaN or infinity aborts the update immediately — and the kernels are written so NaN *propagates* to the loss rather than being masked (a NaN probability is never clamped away, only underflow is). Better a clean abort than 900 more steps of garbage. The model on disk is untouched by construction.
-4. Optionally: log the loss, append to the loss curve, checkpoint every k steps.
+The step counter starts at 1, as AdamW's bias correction needs. Under **gradient accumulation** (`grad_accum_steps = G > 1`, plan v9) a step is `G` executions of the train program, one micro-batch each, then one of the step program. The reported loss is their mean; the timestep, the schedule and checkpoints advance once per optimizer step.
 
-The **learning-rate schedule** is evaluated per step from header fields. Constant, or cosine-with-warmup:
+`EffectiveLr()` computes the **learning rate** each step from header fields — constant, or cosine with warm-up:
 
 ```
 warmup   (step ≤ W):  lr = base · step / W                    (ramp in linearly)
@@ -72,170 +58,193 @@ decay    (t = (step − W)/horizon):  lr = floor + (base − floor)·½·(1 + co
 beyond horizon:       lr = floor = base · min_lr_factor
 ```
 
-Why warm up? Early AdamW steps operate on moment estimates built from almost no data; a few gentle steps let the statistics settle before full-size updates. Why cosine? It spends most of the budget at useful learning rates and glides smoothly to the floor, avoiding the sharp cliffs of step schedules.
+Why warm up? Early AdamW steps use moment estimates built from almost no data; a few gentle steps let them settle. Why cosine? It spends most of the budget at useful rates and glides to the floor.
+
+The cosine spans the **run's horizon**, not the plan's compile-time budget: a fresh run of N steps anneals over N. The checkpoint records the horizon, so `--resume` with no step count trains exactly the remainder and commits the bits the uninterrupted run would have; an explicit count stretches the schedule. `TrainOptions::horizon_steps` sets it directly. A horizon no longer than the warm-up is refused.
 
 ### The gate: no improvement, no change
 
-Would you install a software update that made your phone worse? Neither would SeeAI. If a validation split exists, the engine runs the **eval program** — the compiler's snapshot of the adapted forward pass plus loss, *before* autodiff ever touched the graph — over the held-out set before training and again after (rewinding the dataset so both passes see the identical sample sequence). The plan's batch shape is fixed, so a validation set that is not a whole number of batches ends in a batch whose last rows wrap around to samples already scored. Since G13 (#97) those duplicates do not count: for a plan whose loss is a lone cross-entropy or MSE, the final batch's per-row losses are recomputed from the loss instruction's own operands (the probabilities or the prediction and target), with the kernel's row expression, over its real rows only, so the reported loss is exactly the mean over the set's real samples. A composite loss (xent + KL, pure KL) keeps no per-row values, so its final batch is weighted by its real-row count instead; the duplicates still shape that batch's mean. A loss with an operand in the source model, which the kernels read and the engine does not, is weighted the same way; no compiled plan has one. A set of whole batches reports the plain mean of the batch losses, bit for bit as before. The update is accepted only if `val_final < val_initial`, strictly — and since E9 (#92) `val_final` scores the **best evaluated state**, not the endpoint. With a validation split the engine also evaluates every `eval_every` steps (the device driver's default is a tenth of the run) and keeps a copy of the persistent segment at the best held-out loss seen, the source model's own score being the bar to beat; when training ends that copy is what the arena holds, so merge and commit ship it. On the small corpora an on-device update trains on, the held-out loss bottoms out early and climbs: an endpoint that is still below step 0 used to be committed while a better state had been thrown away. The periodic evaluation writes transients only and the training program writes every transient it reads, so it changes no training bit; `--patience K` ends the run after K evaluations without a new best. `eval_every = 0` is the old loop: two evaluations, the last state committed. Without a validation split, the fallback compares the average training loss over the first and last few steps (a window of up to 20). The device stays untouched on rejection — exit code 3, and the caller can decide `--force` is warranted.
+Would you install a software update that made your phone worse? Neither would SeeAI. With a validation split, the engine runs the **eval program** — the compiler's snapshot of the adapted forward pass and loss, taken *before* autodiff touched the graph — over the held-out set before training and after, on the identical samples. The update is accepted only if `val_final < val_initial`, strictly. Three refinements keep the comparison honest (`runtime/gating/`).
+
+**The best state, not the last.** On a small corpus the held-out loss often bottoms out early and climbs. So the engine also evaluates every `eval_every` steps (the runner's default: a tenth of the run) and keeps a copy of the persistent segment at the best loss seen, the source model's own score being the bar to beat. Merge and commit ship that copy. The eval program writes transients only, and the train program writes every transient it reads, so no training bit changes. `--patience K` stops after K evaluations without a new best; `eval_every = 0` evaluates before and after only and commits the last state.
+
+**The ragged last batch.** The batch shape is fixed, so a set that is not a whole number of batches ends with rows that wrap around to samples already scored. Those duplicates should not count:
+
+- A lone cross-entropy or MSE *whose operands the engine can read* (arena or rodata): the final batch's per-row losses are recomputed over the real rows, and the reported loss is exactly the mean over the real samples.
+- Anything else — a composite loss (cross-entropy + KL, pure KL), which keeps no per-row values, or a loss with an operand in the source model, which only the kernels read: the final batch's mean is weighted by its real-row count. The duplicates still shape that one mean.
+- A set of whole batches reports the plain mean of the batch losses; a masked-loss plan is always scored over its target rows.
+
+**No validation split.** The fallback compares the mean training loss over the run's first and last windows (a fifth of the run each, at most 20 steps). The windows ride in every checkpoint, so a resumed run gates on the whole run.
+
+A rejected update leaves the device untouched and the runner exits 3; `--force`, `--min-improvement` and `--require-accuracy` adjust the verdict ([usage.md](usage.md)).
 
 ### Merge and commit
 
-`RunMerge` executes the merge program: each adapter's `Δ = (α/r)·A@B` materialized into its pinned arena slot. Then `CommitToModel`:
+`RunMerge` re-checks the plan's seal (a stray write since load must fail here, not ship), executes the merge program — each adapter's `Δ = (α/r)·A@B` into its arena slot — and refuses if any delta is not finite. Then `CommitToModel`:
 
-1. Read the source `.smf` file and recompute its `ContentHash64`; if the plan carries a source hash (nonzero), a mismatch **refuses the commit**. You cannot patch the wrong file, or a modified one.
-2. For each emit-table entry — after bounds-checking it against the actual file size — add the delta onto the file's pristine f32 weights: `W′ᵢ = Wᵢ + Δᵢ`. Note the source: the *file's* weights, not the (possibly int8-quantized) rodata copy. Quantization error never reaches the committed model.
-3. Write the result durably (fsync + atomic rename — see storage below) to the output path. The source file itself is never modified.
+1. Lock the output path, so two updates cannot race at the rename.
+2. Stream the source `.smf` into a sidecar and hash *the copy* (`ContentHash64`). If the plan carries a source hash, a mismatch **refuses the commit**: you cannot patch the wrong file, or a modified one.
+3. For each emit-table entry, bounds-checked against the real file, add the delta onto the file's pristine f32 weights: `W′ᵢ = Wᵢ + Δᵢ`. The *file's* weights, not a quantized copy — quantization error never reaches the committed model.
+4. Sync and atomically rename (see storage). The source file is only ever read.
 
 ## verifier/ — the load-time proof
 
-Here's the mindset shift that makes the executor simple: instead of checking bounds *during* execution (every kernel, every step, millions of times), prove the whole program safe *once*, before running any of it. `ValidateInstruction` (`runtime/verifier/plan_validator.cc`) is that proof, run per instruction at load.
+Here's the mindset shift that makes the executor simple: instead of checking bounds *during* execution, millions of times, prove the whole program safe *once*. `ValidateInstruction` (`runtime/verifier/plan_validator.cc`) is that proof, run per instruction at load.
 
-For each instruction, the validator knows — per opcode — exactly which operands are read, which are written, and how many elements each must span, with byte extents derived *exactly as the kernels derive their loop bounds* (a GEMM instruction with dims M, N, K implies extents M·K, K·N, M·N). It then checks every operand reference:
+The validator knows, per opcode, which operands are read, which are written, and how many elements each spans — derived *exactly as the kernels derive their loop bounds* (a GEMM with dims M, N, K implies M·K, K·N, M·N). An operand names one of three address spaces: the **arena**, the plan's read-only **rodata**, or the **source model** file.
 
-- Null refs and zero-extent operands are rejected (a zero-size claim would be an unchecked pointer).
-- The element-count × element-size multiplication is done with `MulOk`, which fails on overflow rather than wrapping — `a > UINT64_MAX / b` asked *before* multiplying. `RangeOk(offset, bytes, size)` similarly refuses to wrap. These two helpers are the *single* way plan bounds math is written, anywhere.
-- Offsets must be element-aligned, and the extent must lie inside the address space the ref's bit 63 selects — arena or rodata.
-- **Writes may only target the mutable arena.** A write to rodata is a validation error, structurally impossible to express at runtime.
-- Unknown opcodes are load errors, never silent skips — a plan from a newer compiler fails loudly.
-- Finally, the **aliasing proof**: within an instruction, any two operand extents where at least one is a write must not overlap. This is what licenses the kernels' `restrict`-qualified pointers (and the vectorization they enable): the no-overlap guarantee isn't an assumption, it's a checked theorem.
-
-An int8 GEMM gets one extra rule: its quantized B operand must live in rodata — quantized bytes are frozen bytes, by construction.
+- Null refs and zero-extent operands are rejected (a zero-size claim is an unchecked pointer).
+- Count × element size goes through `MulOk`, which fails on overflow instead of wrapping; `RangeOk(offset, bytes, size)` likewise. Plan bounds math is written *only* with these two.
+- Offsets are element-aligned and extents lie inside their address space.
+- **Writes target the arena only.**
+- Source-model reads are admitted in the eval program from plan v17 (a plan with a narrow base scores the f32 weights it ships), and in every program from v21 (an adapter-only plan, whose frozen weights stay in the model file).
+- Unknown opcodes and flag bits are load errors, never silent skips.
+- Every float an instruction carries — a scale, a fill value, a clip threshold, an epsilon, a temperature — is finite and in range.
+- An int8 or bf16 GEMM weight lives in rodata: quantized bytes are frozen bytes.
+- The **aliasing proof**: within an instruction, a written extent overlaps no other operand. This licenses the kernels' `restrict` pointers and the vectorization they enable — a checked theorem, not an assumption.
 
 ## executor/ — the kernel library
 
-`update_kernels.h` is the façade; implementations are partitioned per kernel family, all sharing `kernel_policy.h`. Every kernel works over caller-provided arena/rodata pointers. The scratch a kernel owns is named where it lives and is never a source of bits: the transposed GEMM forms keep per-thread buffers that grow once and are reused (the per-column int8 form's scaled rows, and the K-tiled core's accumulators and slabs, 640 KiB a thread at the defaults — see gemm below), and the attention kernels keep row scratch of their own (`attention.cc`). Two ideas run through the whole library — determinism and numerical care — so let's establish both before touring the families.
+`update_kernels.h` is the façade; the families share `kernel_policy.h`. One seam sits between engine and kernels, `ExecutorBackend` (`backend.h`): `Bind` the address spaces, `Execute` one validated instruction, `Flush` deferred work. **cpu** (`cpu_backend.cc`) is the reference; **metal** (`metal_backend.mm`, Apple only) has its own section.
 
-### backend — who executes the instruction stream
-
-Between the engine and the kernels sits one seam, `ExecutorBackend` (`backend.h`): `Bind` the two address spaces, `Execute` one validated instruction, `Flush` any deferred work. The engine decodes, validates and sequences the plan and reads its results off the arena; a backend only executes. Two exist:
-
-- **cpu** (`cpu_backend.cc`) — the kernel library below, called at the very same sites in the very same argument order as before the seam existed. It is the reference: the rest of this section's determinism guarantee is its guarantee, and `--backend cpu` is bit-identical to the pre-backend runtime.
-- **metal** (`metal_backend.mm`, Apple only) — wraps the page-aligned arena as a shared GPU buffer once (zero-copy; the frozen weights too when the plan is page-aligned and writable, as the `.incbin` package is and as the disk-mode package's mapped plan file is — `LoadFromFileMapped`, a private copy-on-write mapping, #158), batches consecutive GPU instructions into one command buffer, and lets a CPU-resident instruction (the MSE and KL losses; since F3 the tiled attention family and since F8 the softmax cross-entropy, the embedding gather and the RoPE angle table run on the GPU) run only after the pending GPU work it depends on — decided from the very operand extents the validator proved. Every `ExecuteRange` ends with a `Flush`, so the arena is coherent whenever the engine reads it.
-
-  What the GPU can hold is a run-time contract of its own (F5 #133, the 1.5B rung). The arena is one buffer, so `Bind` refuses an arena above the device's largest buffer (`maxBufferLength`, 9.5 GB on a 16 GB M5) and an arena plus rodata above its working set (`recommendedMaxWorkingSetSize`, 12.7 GB there), each with the numbers and the remedy (the CPU, or a smaller plan: a smaller micro-batch under `--grad-accum`, `--remat on`, `--attention tiled`). The source model the eval program scores (E12) — or, in an adapter-only plan (v21, F6 #134), every program reads — is bound only when it fits beside them; otherwise it stays a CPU mapping, the device line says `source model on the CPU`, and every program that reads it — the eval program, in a narrow-base plan — runs on the CPU sub-backend whole (`BeginRange`: the engine shows the backend each range before its first instruction; draining the GPU around each source-weight GEMM instead cost eight times the CPU backend's own evaluation on the 1.5B rung), while the train program stays on the GPU: a slower validation pass, and a correct one. The compiler's `--validation-scores plan` keeps the evaluation on the plan's own narrow weights, and the GPU, where the proxy is acceptable (`docs/compiler.md`). The reason is what the GPU does past its working set: it completes command buffers without executing them and attaches no error, so every loss reads zero (observed with a 7.7 GB arena, 2.6 GB of rodata and a 7.55 GB source: 17.8 GB on 12.7). Against that silent form, `Bind` runs a one-dispatch self-test and, on a GPU that reports execution times, `Flush` refuses any later command buffer that completes with none. `SEEML_METAL_WORKING_SET` (bytes) overrides the device's working set, for tests.
-
-  Its kernel library (`metal_kernels.h`, a runtime-owned MSL string) is organized around one GEMM: 64×64 `simdgroup_matrix` tiles, K in panels of 16, each thread fetching its two 4-vectors of the *next* panel into registers before the current panel's multiply-accumulates so global latency overlaps the math; every loop over the 16 accumulator matrices is fully unrolled, which is what keeps them in registers (left rolled, the compiler spills them and the tile runs ten times slower — the single largest finding of the v1.3.0 gate). Shapes with too few tiles split K across threadgroups and sum the partials in split order; skinny shapes — an adapter's rank-8 factors, a K=8 product — take one of three register-blocked forms (one thread per output, one simdgroup per row, one simdgroup or thread per column) whose lane reductions are fixed shuffle trees. Every GEMM kernel is strided and batched, so the attention family costs no kernels of its own: `Q Kᵀ`, `P V`, `dO Vᵀ`, `Pᵀ dO`, `dS K` and `dSᵀ Q` dispatch as batched GEMMs over the `[B·S, H·d]` activations (one batch per sequence and head), with a causal row-softmax kernel between the first two and the softmax backward before the last two. The normalizations run one simdgroup per row. `SEEML_METAL_PROFILE=1` serializes the stream — one command buffer per instruction — and prints GPU time per kernel and shape at exit; it is the tool the kernel work above was driven by, and it is diagnostic only.
-
-  Two instructions can be one dispatch (F7 #138 step 4, 2026-11-04). At a LoRA site the plan carries the base product into C and then the rank-r product with C as its addend (`C' = α·T@B + C`, K ≤ 16, the addend flag); `PlanLowRank` reads each program once, from the extents above (the engine hands the backend the whole program with every range it runs, so the bench build's three-range step hides nothing from it), and where nothing between the two touches C or writes a base operand, and C' aliases no base operand, the base is not dispatched at its own place: at the second instruction's, the tile kernel with the low-rank epilogue (`k_gemm_nn_lr`, `k_gemm_nn_q8_lr`; the rank-r operands staged through threadgroup memory once per half tile, the term a vectorized pass of four columns per thread) writes C' as `k_gemm_nn_small` would — serial k from zero, alpha on the finished sum, the addend first, under the library's precise math — and C as the base kernel would only where the program reads C again — the first instruction after the pair to touch C's bytes must overwrite all of it and read none of it, or there must be none; a read, a partial write or a read-modify-write (an accumulate, an optimizer step, which the validator describes as one write) keeps the store; at a LoRA site nothing reads C but the rank-r instruction, a fact this scan establishes (the compiler's addend fuser proves one reader for the product it folds, not for the addend) — so the arena holds the bits of the two dispatches everywhere they are read, with two passes over the activation fewer. The plan is untouched (no field, no version), the CPU and the tensor-op path run the two instructions as before, and `SEEML_METAL_UNFUSED_LOWRANK=1` keeps them apart on this backend: the same-session control, as `SEEML_METAL_UNSTAGED_ROWS` is for the staged rows kernel. The engine exposes the count (`UpdateEngine::fused_dispatches`); the profile and the spans print it, and how many of those dispatches dropped C's store (the run report does not carry it).
-
-Determinism is **per-backend**: each is bitwise-reproducible against itself; CPU and GPU compare at tolerance (the GPU contracts FMAs and has no double accumulators), and the backend's name travels with every number it produced — the banner, the gate line, `--report`, `bench.json`. One difference is in what is refused, not in rounding: the GPU's clip kernels sum the squared gradient in f32, so a norm that is finite but above √`FLT_MAX` (about 1.8e19) overflows that sum and takes the non-finite-norm refusal — the step refused, nothing written, nothing committed — where the CPU, summing in double, clips it. `--backend auto` takes the GPU when a device exists and says so; otherwise it says so and runs on the CPU.
+Determinism is **per backend**: each is bitwise-reproducible against itself; CPU and GPU agree at tolerance (the GPU contracts multiply-adds and has no double accumulators). The backend's name travels with every number it produced. `--backend auto` takes the GPU when a device exists and says which it chose.
 
 ### Determinism: same bits, any thread count
 
-Floating-point addition is not associative: `(a + b) + c` and `a + (b + c)` can differ in the last bit. So if you split a sum across threads and combine "whenever threads finish," your result depends on scheduling — run twice, get two answers. SeeAI forbids this categorically, with one policy (`kernel_policy.h` + `source/parallel/`):
+Floating-point addition is not associative: `(a + b) + c` and `a + (b + c)` can differ in the last bit. Split a sum across threads, combine "whenever threads finish," and the result depends on scheduling. SeeAI forbids this with one policy (`kernel_policy.h` + `source/parallel/`):
 
-- Work is split into chunks whose boundaries are a **pure function of the problem shape**: grain `g = max(caller_grain, ceil(n/256))`, chunk `c` covering `[c·g, min((c+1)·g, n))`. The thread count appears nowhere in that formula — 256 is the fixed chunk ceiling (`kMaxParallelChunks`), which also lets reductions size stack arrays with no allocation.
-- Each chunk writes only its own output slice (exactly one writer per element — also why there are no data races), or its own partial-reduction slot.
-- Reductions accumulate per-chunk partials in `double`, then combine them **in chunk order** — a fixed association, regardless of which thread computed what, when.
+- Chunk boundaries are a **pure function of the problem shape**: grain `g = max(caller_grain, ceil(n/256))`, chunk `c` covering `[c·g, min((c+1)·g, n))`. The thread count appears nowhere; 256 is the fixed chunk ceiling (`kMaxParallelChunks`).
+- Each chunk writes only its own output slice or partial slot — one writer per element, so no data races.
+- Reductions keep per-chunk partials in `double` and combine them **in chunk order**.
 
-Threads then just *claim* chunks dynamically from an atomic counter (good load balancing), but since chunks are deterministic and combination order is fixed, the bits are identical on 1 core or 8. `SEEML_THREADS=1` never creates a thread at all. Thread count is a throughput knob, not a numerics knob — which is what makes "the loss curve from the dev board reproduces on the target" a guarantee rather than a hope.
+Threads *claim* chunks dynamically, but chunks and combination order are fixed, so the bits are identical on 1 core or 8. Thread count is a throughput knob, not a numerics knob: "the dev board's loss curve reproduces on the target" is a guarantee, not a hope. The width is `--threads`, else `SEEML_THREADS`, else the hardware's; at 1, no thread is created.
 
-The grain constants encode a cost model in two numbers: `kGrainCheap = 32768` elements for arithmetic-bound bodies, `kGrainMath = 4096` for transcendental-heavy ones — chosen so small tensors (LoRA adapters, loss scalars) never leave the calling thread.
+Two grains set the cost model — `kGrainCheap = 32768` elements for arithmetic, `kGrainMath = 4096` for transcendentals — so small tensors never leave the calling thread.
 
 ### gemm — the workhorse
 
-Matrix multiplication is `O(M·N·K)` arithmetic over `O(MN + NK + MK)` data — the rare kernel where compute can outrun memory, *if* you don't thrash the cache. The runtime's answer (`gemm.cc`) is two cache-blocked cores behind six public variants:
+Matrix multiplication is `O(M·N·K)` arithmetic over `O(MN + NK + MK)` data — the rare kernel where compute can outrun memory, *if* you don't thrash the cache. `gemm.cc` answers with cache-blocked cores.
 
-- **BlockedNN** computes `C += α·A@B` with B row-major. Per element the reduction is fixed — `c += a0·b0 + a1·b1 + a2·b2 + a3·b3` over k-quads aligned to `k = 0`, then the `K % 4` tail one term at a time — and everything else is traversal, which is why any tiling, row grouping, packing or thread count produces the same bits. The traversal (E1, #80): K-deep and N-wide tiles from the plan header's GEMM tiles (v11; throughput only, clamped so a tile fits the panel); the active B tile **packed once per tile into a 32 KiB stack panel** — unit-stride, and widened once for int8 / bf16 weights instead of on every sweep (B's rows are N apart in memory, and at power-of-two widths the quad's four streams aliased in L1); and a **four-row register block** over C, so the four B loads that fed 4 FMAs feed 16. A is templated on orientation (`GemmTN` reads it transposed) — a run-time flag in the sixteen scalar loads cost the whole gain. **BlockedNT** (the dX core, eight fixed lanes by `k mod 8`) pairs two rows of C over each four-row B group when `K ≥ 64`: eight dot products share two A streams and four B streams, each product still landing in its own lane. Both cores run under one **2D task grid** — 64-row bands, plus whole-tile column bands when the rows alone are too few (an adapter's `dB` has M = rank) — a pure function of the shape, claimed dynamically; the row-only split it replaces handed each task a single row of a large GEMM. Apple M5, bit-identical on every shape and section: NN 30 → 49 GFLOP/s on one core and 175 → 332 on eight at D = 512 (14 → 49 and 67 → 260 at SmolLM's 49k-vocab head), NT 28 → 46 and 183 → 288, the rank-16 `dB` 101 → 134; end to end `dec_wide` 1,808 → 2,637 tok/s and the SmolLM-135M-shaped q8 fixture 196 → 269.
-- **BlockedNT** computes `C = α·(A row · B row)` dot products for the transposed-B case, four output columns per pass so the streamed A row is reused from L1 four times. At a vocabulary-wide inner dimension (`K ≥ 16,384` by default — `NtKTiles` in `kernel_policy.h`, a compiled-in policy, not a plan field) the same reduction runs **K-tiled** (`BlockedNTKTiled`, 2026-12-02): K becomes the outer loop of a 64 × 64 block of outputs in 1,024-column tiles, so a slab of B serves the whole block while it is cached instead of being read from memory once per row pair. Each output's eight lane accumulators persist across the tiles in a per-thread buffer, and int8 / bf16 weights are widened a slab at a time; the lane of every term, the `K % 8` tail and the combine order are the untiled core's, so the bits are too — a unit test holds the two cores bitwise equal over shapes, storage forms, tile settings and thread counts.
+**BlockedNN** computes `C += α·A@B`. Each element's reduction is fixed: `c += a0·b0 + a1·b1 + a2·b2 + a3·b3` over k-quads aligned to `k = 0`, then the `K % 4` tail. The rest is traversal and changes no bit: tiles of K and N from the plan header (v11), the active tile of B **packed once into a 32 KiB stack panel**, and a **four-row register block** sweeping C.
 
-The eight variants — `NN`, `NT`, `TN`, accumulating `NN`, the int8 forms `NNQ8`/`NTQ8` and the bf16 forms `NNBF16`/`NTBF16` — are thin wrappers selecting core, A's orientation, and whether C is zeroed or accumulated. Recall from [compiler.md](compiler.md) why `NT` and `TN` exist at all: they are the two matmul VJPs (`dX = dC@Wᵀ`, `dW = Xᵀ@dC`). The narrow-storage variants are **not free**, and an earlier version of this page said they were: every int8 or bf16 element is widened to f32 before it is multiplied (the per-tensor int8 scale does ride the existing α multiply, so *that* part costs nothing). What the kernels control is how often — once per packed tile in the NN core, once per eight-wide block in the NT core (once per slab in its K-tiled form), never once per sweep — and `seeml-bench`'s q8 rows exist to measure the remainder: on an Apple M5 the int8 NN GEMM runs at 50.9 GFLOP/s against 48.9 for f32 (the 4× smaller weight stream pays for the widening), where before the packed panel it ran at 21.6 against 29.5. All variants run under the 2D task grid described above; each task owns a disjoint cell of C whose arithmetic order matches the serial code exactly.
+**BlockedNT** computes dot products of A rows with B rows, in eight fixed lanes by `k mod 8`. At a vocabulary-wide inner dimension (`K ≥ 16,384`; `NtKTiles`, a compiled-in policy) it walks K in tiles so a slab of B serves a block of outputs while cached; a unit test holds tiled and untiled bitwise equal.
+
+They run under a **2D task grid** of row and column bands — a pure function of the shape — in which each task owns a disjoint cell of C.
+
+The public variants are thin wrappers: `NN`, `NT`, `TN`, accumulating `NN`, the int8 forms `NNQ8`/`NTQ8` and the bf16 forms `NNBF16`/`NTBF16`. Narrow storage is **not free**: every int8 or bf16 element is widened to f32 before it is multiplied — once per packed tile or slab, never per sweep. A per-tensor int8 scale rides the α multiply; a per-column scale is applied as the weight widens (NN) or to the A row (NT).
+
+Kernel-owned scratch is never a source of bits: per-thread buffers for the K-tiled core (640 KiB at the defaults) and the per-column `NTQ8` form, and the attention kernels' row scratch (`attention.cc`). Each grows once and is reused.
 
 ### The relaxed GEMM family — a permission, and what it buys
 
-Plan v18 lets the compiler mark a frozen-weight GEMM `kFlagRelaxed` (`--precision certified-bf16`). The bit is a *permission*, never a demand: the exact kernel is always a valid execution of a relaxed instruction, and the CPU backend takes the permission only when the package was built with `SEEML_ACCELERATE` (the emitted `build.sh` sets it on Apple hosts for a relaxed plan), running an f32-weight GEMM, or an int8 weight widened panel by panel (4 MiB of f32 at a time, or 256 output columns of the full reduction when that is more — a narrower panel left the LM head's dX product, whose reduction is the vocabulary, as dozens of skinny SGEMM calls at a quarter of the rate — the per-column or per-tensor scale applied as it widens; F4 #132), on Accelerate's SGEMM — the AMX / SME matrix units the portable cores cannot reach, 2–3× their rate; a bf16 base stays on the portable kernels. The Metal backend takes it on every non-skinny, unbatched frozen-weight GEMM when its second kernel library built: Metal 4's tensor ops (`MetalPerformancePrimitives` `matmul2d`, the M5's per-core neural accelerators), two dispatches per GEMM — `k_to_bf16` rounds the activation to bfloat16 (round to nearest, ties to even, the rounding `tool/frontier_exec.py` models) into a backend-owned scratch, then the 64×32 tensor-op tile multiplies it against the *exact* stored weight (int8 levels, bf16, or f32) into f32 accumulators and applies the epilogue (the per-tensor or per-column int8 scale, bias, activation, addend) on the cooperative destination tensor. An NT int8 GEMM's reduction-index scales are folded into the activation before the rounding. The op fixes its reduction order, so a relaxed dispatch is bitwise run-to-run on its device like every other kernel here; its bits differ from the simdgroup kernels' and the CPU's by about one bf16 rounding of the activation, which is what the numerics certificate the plan must carry (P3) prices. Where Metal 4 is absent (before macOS 26) the backend says so in its device line and runs relaxed instructions on the exact kernels. Plan v20 extends the family to the tiled attention opcodes (F3 #131): under certified precision a tiled plan's four training attention instructions carry the bit too, and at head widths up to 64 the Metal backend runs them as `k_attn_{fwd,dq,dk,dv}_tiled_mma` — the blocked kernels' passes (a threadgroup per 32 query or key rows, the other operand staged 32 rows at a time) with every block's products on `simdgroup_matrix` tiles: `QKᵀ` and `dO Vᵀ` (and their transposes for dK and dV) as 8 × 32 tiles of fragment products, `P V`, `dS K`, `dSᵀ Q` and `Pᵀ dO` as fragment products into 8 × 64 accumulators, the elementwise work between (scale, causal mask, exp against the stats row, delta, dS) on the staged block. These need no Metal 4 and no second library. The expressions and the stats row are the exact family's; the f32 summation order is not, so the bits differ from the blocked kernels' at f32 rounding, which the certificate's `attn.*.tiled` sites price for any order. Wider heads, and the CPU at every width, run the exact family. Both backends count the instructions they ran on a relaxed kernel (`ExecutorBackend::relaxed_executions`; the CPU's device line, too, says whether it has SGEMM or the exact kernels for them): the engine exposes the count, the generated driver writes it into the run report as `relaxed_executions`, and `seeml-plan-probe` records it per instruction in its trace, so a measured row or a diff report says which kernels it measured — and a diff whose C++ arm ran the exact kernels cannot verify a certificate (review F42). Whether a relaxed plan may run at all is the loader's rule, not the validator's (F2 #206): `ValidateInstruction` admits the bit on the plan version alone, and `DecodePlan` then refuses a plan carrying it unless the caller's `RelaxedPlanPermit` names the plan's seal. The generated runner's permit is the hash its `build.sh` compiled in after the certificate gate (`SEEML_CERTIFIED_PLAN_HASH`, zero in every exact package), so an exact package given a relaxed plan — embedded, beside the binary, or by `--plan` — exits 1 at load ("the plan carries N relaxed instruction(s) and this package was built with no numerics certificate for it"), and a certified package runs its own plan and no other relaxed one. The runner has no flag that widens this. The one other permit is `UncertifiedForMeasurement`, for the instruments that must run a relaxed plan before a certificate can exist: `seeml-plan-probe --relaxed-for-measurement` (which `tool/frontier_exec.py` passes), the fuzzer, and the test suites. What the gate is and is not — a build-time check bound by a 64-bit seal, not a signature — is stated in [formats.md](formats.md). On Metal a relaxed product whose inner dimension is two slabs of 1,024 or more runs split over K (2026-12-04): a slab per threadgroup into a bounded private workspace (128 MiB) and a finish kernel that sums the slabs in order and applies the epilogue, because the tensor op slows as the K one threadgroup reduces over grows (a 512 x 896 x 151,936 product: about 100 ms unsplit, 35 ms split); shorter products dispatch as before.
+Exact f32 arithmetic is the default. From plan v18 the compiler (`--precision certified-bf16`) may mark a frozen-weight GEMM `kFlagRelaxed`; v20 extends the mark to tiled attention. The bit is a *permission*, never a demand: the exact kernel is always a valid execution.
+
+- **cpu** takes it for a GEMM with an f32 or int8 weight, and only when built with `SEEML_ACCELERATE` (the emitted `build.sh` sets it on Apple hosts for a relaxed plan): the product runs on Accelerate's SGEMM, int8 widened a panel at a time (4 MiB, or 256 output columns if larger) into a backend-owned buffer. A bf16 base, and attention, stay on the portable kernels.
+- **metal** takes it for a non-skinny, unbatched GEMM where Metal 4 tensor ops exist (macOS 26 or later): `k_to_bf16` rounds the activation to bfloat16, and a tensor-op tile multiplies it against the *exact* stored weight. Without Metal 4 the device line says so and the exact kernels run. A long K is split into 1,024-column slabs, in a private workspace bounded at 128 MiB.
+- **metal** runs relaxed tiled attention as `k_attn_{fwd,dq,dk,dv}_tiled_mma` at head widths up to 64; wider heads run exact. This needs no Metal 4.
+
+A relaxed dispatch is still bitwise run-to-run on its device. Its bits differ from the exact kernels' — by about one bf16 rounding of the activation for a GEMM, by f32 summation order for attention — and the plan's numerics certificate prices that difference ([formats.md](formats.md)).
+
+**Whether a relaxed plan runs at all is the loader's rule.** `DecodePlan` refuses one unless the caller's `RelaxedPlanPermit` names the plan's seal. The generated runner's permit is the hash its `build.sh` compiled in after the certificate gate (`SEEML_CERTIFIED_PLAN_HASH`, zero in an exact package). So an exact package handed a relaxed plan — embedded, beside the binary, or by `--plan` — exits 1 at load, and a certified package runs its own plan and no other relaxed one. No runner flag widens this. The other permit, `UncertifiedForMeasurement`, is for instruments that run before a certificate can exist: `seeml-plan-probe --relaxed-for-measurement`, the fuzzer, the tests. The check is bound by a 64-bit seal, not a signature.
+
+Both backends count the instructions they ran relaxed (`ExecutorBackend::relaxed_executions`), and the run report carries the count.
 
 ### loss — where numerical stability lives
 
-First, the vocabulary, because it recurs everywhere in ML: a classifier's raw output scores are its **logits**; **softmax** converts logits into a probability distribution by exponentiating each and normalizing — `pᵢ = exp(zᵢ)/Σⱼ exp(zⱼ)`, so bigger scores get bigger shares and everything sums to 1; and **cross-entropy** scores the result as `−log p(correct class)` — nearly free when the model is confidently right, ruinous when it is confidently wrong, which is exactly the incentive you want a loss to create.
+A classifier's raw scores are its **logits**; **softmax** turns a row of them into probabilities, `pᵢ = exp(zᵢ)/Σⱼ exp(zⱼ)`. Compute that naively with a logit of 800: `exp(800)` overflows to infinity and your probabilities become NaN. The classic fix (the **log-sum-exp trick**) is to subtract the row maximum first. Softmax is invariant to shifting all logits, so `exp(zᵢ − max)/Σexp(zⱼ − max)` is identical and never overflows. Every softmax in `loss.cc` does this. The backward rules are in [compiler.md](compiler.md); what the kernels add is care:
 
-Now try computing that softmax naively with a logit of 800. `exp(800)` overflows to infinity; your probabilities become NaN. The classic fix (the **log-sum-exp trick**): subtract the row maximum first. Since softmax is invariant to shifting all logits, `exp(zᵢ − max)/Σexp(zⱼ − max)` is mathematically identical and never overflows (the largest exponent is exactly 0). Every softmax in `loss.cc` does this.
+- **Softmax cross-entropy**, `L = −(1/N)·Σₙ log p(yₙ)`, accumulates in double, in chunk order. An f32 probability holds a row's loss only down to its own underflow, so below 10⁻¹² the loss is read from the logits instead — `log Σ exp(z − max) − (z_y − max)`, in double — and a confidently wrong row reports its true loss. The masked form averages over target rows only.
+- **MSE** is `L = (1/n)·Σ(pᵢ − tᵢ)²`.
+- **KL distillation** softmaxes student and teacher logits at temperature T and takes `(1/N)·Σₙ Σ_c p_t·(log p_t − log p_s)` times a scale the compiler writes into the plan (v8): `T²`, which keeps the soft-target gradient commensurate with a hard-label term at any temperature.
 
-- **Softmax cross-entropy**: `L = −(1/N)·Σₙ log p(yₙ)`, accumulated in double, per-chunk, chunk-ordered. A NaN probability propagates (so the engine's finite-loss guard trips). An f32 probability can hold a row's loss only down to its own underflow, so below 10⁻¹² the loss is read from the row's logits instead — `log Σ exp(z − max) − (z_y − max)`, in double — and a confidently wrong row reports its own loss (until 2026-11-25 it reported `−log 10⁻¹²` = 27.63 whatever the logits said, and the gate compared validation losses with that ceiling on them). At and above the floor the expression, and every bit, is unchanged; KL reads the student's log-probability the same way. Backward: the beautiful `dlogits = seed·(probs − onehot)/N`.
-- **MSE**: `L = (1/n)·Σ(pᵢ − tᵢ)²`, backward `dp = 2·seed·(p − t)/n`.
-- **KL distillation**: both student and teacher logits softmaxed at temperature T (dividing logits by T softens the distributions, exposing the teacher's "dark knowledge" — the relative probabilities of *wrong* classes); loss is `T²·(1/N)·Σₙ Σ_c p_t·(log p_t − log p_s)` — the forward **KL divergence**, the standard measure of how far one probability distribution strays from another, zero exactly when they agree — scaled by `T²` as in Hinton et al., so that the soft-target gradient `dlogits = seed·T·(p_s − p_t)/N` stays commensurate with a hard-label term whatever the temperature (without the `T²`, raising `T` would silently shrink the distillation term of `xent+kl` by `1/T²`). The compiler decides the scale and writes it into the plan (SEEU v8); the kernel only multiplies, so a pre-v8 plan still computes the unscaled divergence it was compiled for.
+### activation, normalization, optimizer
 
-### activation — forward/backward pairs
+Each backward differentiates *exactly its forward's expression* — which is what makes gradient checking meaningful. ReLU is `x ≤ 0 ? 0 : x`; its backward passes `dy` unless `x ≤ 0`. GELU is the tanh approximation `0.5·x·(1 + tanh(√(2/π)·(x + 0.044715·x³)))`. SiLU is `x·σ(x)`, `σ` the sigmoid `1/(1+e⁻ˣ)`.
 
-Each backward differentiates *exactly its forward's expression* — the discipline that makes gradient checking meaningful:
-
-- **ReLU**: `max(x, 0)`; backward gates `dy` on `x > 0` (subgradient 0 at the kink).
-- **GELU** (tanh approximation): `0.5·x·(1 + tanh(√(2/π)·(x + 0.044715·x³)))`, and its exact derivative.
-- **SiLU**: `x·σ(x)`, where `σ` is the *sigmoid* `1/(1+e⁻ˣ)` — the S-curve that squashes any real number into (0, 1); backward `dy·σ(x)·(1 + x·(1 − σ(x)))`.
-
-### normalization — LayerNorm with receipts
-
-Forward, per row of width d: mean μ, biased variance, `rstd = 1/√(var + 10⁻⁵)`, output `(x − μ)·rstd·γ + β` — and the per-row μ and rstd are **cached** into the two companion slots the compiler allocated. Backward then uses them directly: with `x̂ = (x − μ)·rstd` and `g = dy·γ`,
+**LayerNorm**, per row: mean μ, biased variance, `rstd = 1/√(var + ε)` (ε from the plan; 10⁻⁵ by default), output `(x − μ)·rstd·γ + β`. The row's μ and rstd are **cached** in two slots the compiler allocated, and backward uses them: with `x̂ = (x − μ)·rstd` and `g = dy·γ`,
 
 ```
 dx = rstd · (g − mean(g) − x̂·mean(g·x̂))
 ```
 
-— the two mean-subtractions being exactly the correction terms from differentiating through a row's own statistics. Row sums accumulate in double. Only `dx` is computed; γ and β are frozen by design ([compiler.md](compiler.md)).
+The two subtractions come from differentiating through a row's own statistics. Row sums accumulate in double. Only `dx` is computed; γ and β are frozen. RMSNorm lives beside it.
 
-### optimizer — clip, SGD, AdamW
+**The optimizer.** `SgdStep` and `AdamWStep` apply the update equations of [compiler.md](compiler.md) in place; the moments live in the persistent segment, so a checkpoint keeps Adam's memory. `ClipNorm` computes a tensor's L2 norm, `√(Σgᵢ²)`, with double partials in chunk order, so even the *decision* to clip is deterministic. From plan v12 the clip rides the step: the instruction carries the threshold and consumes `g·min(1, max_norm/‖g‖)` without rewriting the gradient. A step can refuse: a non-finite norm is an error before that tensor's parameters or moments are touched.
 
-`ClipNorm` computes a tensor's L2 norm — its Euclidean length, `√(Σgᵢ²)` — with double partials, chunk-ordered (so even the *decision* to clip is deterministic), and rescales by `max_norm/‖g‖` only if `‖g‖ > max_norm`. `SgdStep` and `AdamWStep` apply the update equations derived in [compiler.md](compiler.md), in place, with the moments living in the persistent segment — which is precisely why a checkpoint can resume mid-optimization without losing Adam's memory. From plan v12 the clip normally rides the step itself (E3, #82): the step instruction carries the threshold, computes the same chunk-ordered norm, and consumes `g·min(1, max_norm/‖g‖)` — the very float `ClipNorm` would have stored, rounded in a statement of its own so no compiler contracts it into the update — without rewriting the gradient, which removes one full read+write pass per tensor per step (1.07–1.19× on the optimizer phase, Apple M5). It is also the one kernel that can refuse: a norm that is not finite returns an executor error before that tensor's parameters or moments are touched, instead of scaling the tensor by `0·∞ = NaN` and letting the *next* step's loss guard find out. `FusedMap` (plan v13, E4) runs an elementwise chain **block-wise**: 1,024 floats at a time, stage by stage, each stage its own loop with the standalone kernel's expression — separate loops are what keep a stage's multiply from being contracted into the next stage's add, so the chain is bit-identical to the sequence, and the block staying in L1 is what removes the arena round trips (1.2–2.0× the sequence at kernel level; the first and last stages are restrict-qualified, the middle ones run in place). On Metal one thread per element interprets the stages, each in a statement of its own. The rest of the batch is the same kind of change — memory traffic, never bits: the RoPE kernels read their cos/sin from a `kRopeTable` result built once per program execution with the identical fp32 recurrence (5.4× on the rotation at one thread, 2.4× at eight, SmolLM geometry), `ReduceRows` accumulates each 256-column tile on the stack and writes `db` once instead of read-modify-writing shared cache lines every row, and the evaluation argmax runs over the standard chunk geometry with per-chunk integer tallies.
+Some kernels cut memory traffic, never bits: `FusedMap` (plan v13) runs an elementwise chain a block at a time, each stage its own loop; RoPE reads a `kRopeTable` result built once per program execution.
+
+### metal — the same programs on a GPU
+
+The Metal backend wraps the arena as a shared GPU buffer — zero-copy, which is what the 16 KiB alignment is for — and the frozen weights too when the plan's bytes are page-aligned and writable (an embedded or mapped plan). Consecutive GPU instructions share one command buffer. Some instructions run on its CPU sub-backend instead: the MSE and KL losses, any whose dimensions or dispatch grid would overflow 32 bits, and any that reads a source model the GPU does not hold. Each waits for the pending GPU work it depends on, decided from the extents the validator proved. Every range ends with a `Flush`, so the arena is coherent whenever the engine reads it.
+
+**What the GPU can hold is a contract.** `Bind` refuses an arena above the device's largest buffer (`maxBufferLength`), and an arena plus rodata above its working set (`recommendedMaxWorkingSetSize`), with the numbers and the remedy: the CPU, or a smaller plan (`--grad-accum`, `--remat on`, `--attention tiled`). The source model joins them on the GPU only if it fits; otherwise the device line says `source model on the CPU` and every program that reads it runs on the CPU whole (`--validation-scores plan` keeps evaluation on the GPU). Why so strict? Past its working set, the GPU completes command buffers without executing them and reports no error — every loss reads zero. So `Bind` runs a one-dispatch self-test, and `Flush` refuses a command buffer that completes with no execution time.
+
+**The kernels** (`metal_kernels.h`) are built around one GEMM on 64 × 64 `simdgroup_matrix` tiles; a product with a dimension of 8 or less takes a skinny form. A shape with few tiles, or a very long K, splits K across threadgroups and sums the partials in split order — in private memory `Bind` does not count, of which only the long-K term is held to 128 MiB. The GEMM kernels are strided and batched, so attention's products dispatch as batched GEMMs with a causal row-softmax kernel between.
+
+**Two instructions can be one dispatch.** At a LoRA site the plan computes the base product into C, then the rank-r product with C as its addend. Where nothing between the two touches C, `PlanLowRank` runs the pair as one tile kernel with a low-rank epilogue (`k_gemm_nn_lr`, `k_gemm_nn_q8_lr`) — bit-identical wherever the arena is read. `UpdateEngine::fused_dispatches` counts them.
+
+**One refusal differs.** The GPU's clip kernels sum the squared gradient in f32, so a finite norm above about 1.8e19 overflows and takes the non-finite-norm refusal — nothing written, nothing committed — where the CPU, summing in double, clips it.
+
+Diagnostic environment switches: `SEEML_METAL_PROFILE=1` (one command buffer per instruction; GPU time per kernel at exit), `SEEML_METAL_SPANS=1` (GPU busy against CPU wall time), `SEEML_METAL_UNFUSED_LOWRANK=1` and `SEEML_METAL_UNSTAGED_ROWS=1` (same-session controls: no low-rank fusion; no staged skinny-rows kernel), `SEEML_METAL_WORKING_SET=<bytes>` (overrides the working set, for tests).
 
 ## pipeline/ — the corpus
 
 ### dataset — validation, then randomness done right
 
-The SDS container is fully validated before the first sample is served — magic, version, and the payload-size arithmetic done overflow-safe, exactly in the spirit of the plan loader. Class labels are range-checked against the plan's softmax width up front, so a corrupt label can't index out of bounds mid-training.
+The SDS container is fully validated before the first sample is served. Before training, the feeder contract holds the corpus to the plan: the geometry matches the batch, class labels index inside the narrowest softmax, token ids inside the narrowest embedding table — corrupt data can't index out of bounds mid-training.
 
-Shuffling poses a question worth dwelling on: how do you shuffle *reproducibly, on every platform*? Not with `std::shuffle` — the standard deliberately doesn't pin down distribution algorithms across implementations. SeeAI uses two classical pieces:
+How do you shuffle *reproducibly, on every platform*? Not with `std::shuffle` — the standard doesn't pin its algorithms across implementations. SeeAI uses two classical pieces:
 
-- **SplitMix64**, a tiny, fast PRNG — *pseudorandom number generator* — (add a golden-ratio-derived constant; xor-shift and multiply twice) with a fully specified, platform-independent output sequence.
-- **Fisher–Yates**: for `i` from n−1 down to 1, swap element `i` with a random element in `[0, i]`. One pass, every permutation equally likely — the canonical unbiased shuffle.
+- **SplitMix64**, a tiny PRNG (*pseudorandom number generator*) with a fully specified, platform-independent output sequence.
+- **Fisher–Yates**: for `i` from n−1 down to 1, swap element `i` with a random element in `[0, i]`. One pass, every permutation equally likely.
 
-Each **epoch** — one full pass through the dataset — ends by reshuffling with the PRNG's *advancing* state, so every epoch sees a fresh permutation, yet the entire sequence of permutations is a pure function of the initial seed. The validation split, if requested, is carved from the corpus *tail* before shuffling ever starts — held-out means held out.
+Each **epoch** — one full pass through the dataset — ends by reshuffling with the PRNG's *advancing* state: a fresh permutation every epoch, yet the whole sequence is a pure function of the seed. The validation split is carved out before shuffling starts — held-out means held out.
 
 ### batch_pipeline — overlapping I/O with compute
 
-While step s computes, someone could already be gathering batch s+1. That someone is the feeder thread, and the coordination is the classic **producer-consumer** pattern: one staging buffer, one mutex, one condition variable, one boolean `full`. The feeder fills the buffer while `full == false` and flips it true; `NextBatch` waits on `full == true`, copies out, flips it false, and wakes the feeder. Each side touches the buffer only in its own phase of the flag — that alternation *is* the correctness argument.
+While step s computes, a feeder thread is already gathering batch s+1. The coordination is the classic **producer-consumer** pattern: one staging buffer, one mutex, one condition variable, one boolean `full`. The feeder fills the buffer while `full == false` and flips it true; `NextBatch` waits for `full == true`, copies out, flips it false and wakes the feeder. Each side touches the buffer only in its own phase of the flag — that alternation *is* the correctness argument.
 
-(The class-label bound the feeder contract proves is scanned **once per dataset**: `ValidateClassLabels` caches the exact extent of the ids, so the three or four validations an update performs — every `Train` and every `Evaluate` re-checks its corpus — cost one pass, any later bound is answered exactly without a rescan, and a split re-proves the halves it produces. In the worker pool, only the **last** worker out of a job wakes the caller, with `notify_one`: the caller's wait needs every holder gone, so the earlier broadcasts were wake-ups it could only re-check and sleep on, one mutex acquisition each.) Two properties matter more than the concurrency: the staged sequence is **exactly the serial sequence** — pipelining changes *when* batches are materialized, never *which* — and the destructor joins the thread on every exit path (the engine scopes the pipeline so even an error return can't leak it). With `SEEML_THREADS=1`, no thread is created at all and `NextBatch` fills synchronously — serial mode isn't a special case, it's the same code with the overlap removed.
+The staged sequence is **exactly the serial sequence**: pipelining changes *when* batches are materialized, never *which*. The destructor joins the thread on every exit path. With `SEEML_THREADS=1` no thread is created and `NextBatch` fills synchronously — the same code with the overlap removed.
 
 ## storage/ — durable state
 
 ### Why "just write the file" is a bug
 
-Suppose the device loses power halfway through writing the updated model. What's on disk? Half a file. Worse: even a *completed* `write()` may still be sitting in OS caches, and the power cut eats it. It turns out crash-safe persistence has a standard liturgy, and `durable_io.cc` follows it exactly:
+Suppose the device loses power halfway through writing the updated model. What's on disk? Half a file. Worse: even a *completed* `write()` may still sit in OS caches. Crash-safe persistence has a standard liturgy, and `durable_io.cc` follows it:
 
-1. Write everything to a **sidecar** file, looping on partial writes and retrying `EINTR`. The sidecar is always a file the writer itself creates, under a name no other writer has (`path + ".tmp.<pid>.<n>"`) and with a create that refuses whatever already holds that name instead of opening it: an existing file is never truncated, a symlink never followed, and the only sidecar a failed write removes is its own. The model commit's ranged editor and the runner's `--report` stage their bytes the same way.
-2. Sync the sidecar — force the bytes out of the cache onto the medium. Not optional; a failed sync fails the operation. On macOS that is `fcntl(F_FULLFSYNC)`: `fsync` there hands the bytes to the drive and returns while they may still sit in the drive's own cache, and its man page sends anything that needs write ordering to `F_FULLFSYNC` (a filesystem without it gets `fsync`). Everywhere else it is `fsync`.
-3. `rename(tmp, path)` — POSIX guarantees this is **atomic**: any observer sees the old file or the new file, never a mixture.
-4. Sync the *directory* the same way, best-effort — the rename itself is a directory entry that also needs to reach the medium.
+1. Write everything to a **sidecar** file, looping on partial writes and retrying `EINTR`. The writer creates the sidecar itself, under a name no other writer has (`<path>.tmp.<pid>.<n>`), and the create refuses whatever already holds that name: an existing file is never truncated, a symlink never followed, and a failed write removes only its own sidecar.
+2. Sync the sidecar — force the bytes out of the cache onto the medium. A failed sync fails the operation. On macOS this is `fcntl(F_FULLFSYNC)`, because `fsync` there may return while the bytes sit in the drive's own cache; elsewhere, `fsync`.
+3. `rename(sidecar, path)` — POSIX guarantees this is **atomic**: any observer sees the old file or the new file, never a mixture.
+4. Sync the *directory*, best-effort — the rename is a directory entry that must reach the medium too.
 
-A power cut at any instant leaves either the complete old file or the complete new file. Never a torn one. This one function is the runtime's *only* path for bytes that must survive a power cut; commits and checkpoints both go through it. (The API takes a gather-list of byte spans, so header + payload are written without staging a concatenated copy.)
+A power cut at any instant leaves the complete old file or the complete new file, never a torn one. Every staged write follows this sequence: checkpoints (`WriteFileDurable`), the model commit (`DurableFileEdit`, which patches ranges of the sidecar) and the runner's `--report`. A writer killed before its rename leaves a sidecar behind; the next checkpoint, commit or report to that path collects it — only a sidecar whose process is gone.
 
 ### checkpoint — resumable, but never confusable
 
-A checkpoint (the SEKP container — [formats.md](formats.md)) is the arena's persistent segment — adapters plus optimizer moments — prefixed by a header carrying three protections: the **plan hash** (a checkpoint resumes only under the *exact* plan that produced it — offsets are meaningless under any other layout), the persistent **size** (must match), and a **payload hash** (a bit-flipped checkpoint is rejected before a single byte reaches the arena). Foreign, stale, or corrupt state never loads; the engine warns and trains from scratch instead. Resuming also restores the step counter, so AdamW's bias correction continues from the right t.
+A checkpoint (the SEKP container — [formats.md](formats.md)) is the arena's persistent segment — adapters plus optimizer moments — with the step counter, the run's horizon and the gate's state. Its header refuses confusion at every level:
+
+- a **header hash**, field bounds and an exact file length, checked before anything is used;
+- the **plan hash** (offsets are meaningless under any other layout) and the persistent **size**;
+- a **payload hash**: a bit-flipped checkpoint is rejected before a byte reaches the arena;
+- the **run binding**: the corpus, the split, the shuffle seed and the backend the run started on.
+
+On resume the engine also re-measures the gate's stored losses and requires them to the bit. `--resume` is strict. No file at the path is a fresh run, said so. A file that is there and cannot be resumed is **refused** — exit 1, the file left as it was — because training from scratch would overwrite it and hand you a run you did not ask for.
 
 ## diagnostics/ — errors by process
 
-Mirrors `compiler/diagnostics/`: one-line `"<unit>: <message>"` diagnostics formed by header-only process modules over a shared core — message formation only, since the zero-dependency runtime has no logger.
-
-| module | process delimited | units |
-|---|---|---|
-| `feeding/` | SDS decode + batch staging | `Dataset`, `BatchPipeline` |
-| `validating/` | load-time plan verification | `PlanValidator` |
-| `executing/` | engine lifecycle + dispatch | `UpdateEngine` |
-| `persisting/` | checkpoints + atomic commits | `DurableIO`, `Checkpoint` |
+Mirrors `compiler/diagnostics/`: one-line `"<unit>: <message>"` diagnostics formed by header-only modules — message formation only, since the zero-dependency runtime has no logger. Every error leaving `Train` must have this form (`WellFormedDiagnostic`). Each module names its units: `feeding/` (`Dataset`, `BatchPipeline`), `validating/` (`PlanValidator`), `executing/` (`UpdateEngine`) and `persisting/` (`DurableIO`, `Checkpoint`).
 
 ## Vendoring
 
-Every unit above (plus the `source/plan/` ABI headers, `source/identity/hash.h`, and the `source/parallel/` substrate) is vendored into the emitted package by the compiler's `native_emitter`, whose generated `build.sh` compiles the runtime translation units and links `model_update` — the package builds with no access to this repository. The runtime is not a library you install on the device; it's source that travels *with each update*.
+Every unit above, with the parts of `source/` it depends on (the plan ABI, hashing, bounds and contracts, the parallel substrate, the platform seam, the dataset and tokenizer formats), is vendored into the emitted package by the compiler's `native_emitter`. Its generated `build.sh` compiles them and links `model_update`: the package builds with no access to this repository. The runtime is not a library installed on the device; it is source that travels *with each update*.
 
 ## To recap
 
-- The runtime is a small VM executing three compiler-fixed instruction streams with **one** allocation.
-- Safety is front-loaded: hash the plan, prove the header, validate every operand's bounds *and* the no-aliasing theorem once at load — then dispatch blindly.
-- Kernels are numerically careful (log-sum-exp, double partials, cached statistics) and **bitwise-deterministic** at any thread count, by chunking on problem shape and combining in fixed order.
-- The corpus shuffles with SplitMix64 + Fisher–Yates for platform-independent reproducibility; a feeder thread hides I/O behind compute without changing the batch sequence.
-- Nothing durable is ever half-written (fsync + atomic rename), nothing improves nothing changes (the eval gate), and nothing foreign is ever trusted (hash-bound commits and checkpoints).
+- The runtime is a small VM executing four compiler-fixed instruction streams over **one** pre-planned arena.
+- Safety is front-loaded: check the seal, prove the header, validate every operand's bounds *and* the no-aliasing theorem once at load — then dispatch blindly.
+- Kernels are numerically careful and **bitwise-deterministic** at any thread count, by chunking on problem shape and combining in fixed order.
+- Nothing durable is half-written (sync + atomic rename), nothing that fails to improve is committed (the gate), nothing foreign is trusted (hash-bound plans, commits and checkpoints).
 
 ## Testing
 
-Runtime suites, organized to mirror this partition (`test/runtime/<subsystem>/*_test.cc` — see [test/README.md](../test/README.md)): `executor/kernels` (per-family numeric checks against references), `pipeline/dataset` and `pipeline/batch_pipeline` (the staged sequence is exactly the serial one), `verifier/verifier` (per-opcode bounds proofs, plus the regression that every compiled instruction validates), `storage/storage` (durable writes, checkpoint binding and corruption rejection), `dispatcher/engine` (the boundary contracts and the unit registry), and `dispatcher/update_engine` (the VM lifecycle end to end, gradient checks, checkpoint resume), plus the cross-half `system/update_system_test` and the emitter suite that verifies the vendored package layout.
+The runtime suites mirror this partition under `test/runtime/<subsystem>/` — see [test/README.md](../test/README.md).
