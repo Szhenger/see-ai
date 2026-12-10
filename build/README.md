@@ -3,73 +3,56 @@
 ## What does it even mean to "build" a program?
 
 You've written source code — text files ending in `.cc` and `.h`. A computer
-can't run text; it runs machine code. **Building** is the process of turning
-one into the other, and it happens in two distinct steps that are worth
-keeping separate in your head:
+can't run text; it runs machine code. **Building** turns one into the other,
+in two steps worth keeping separate in your head:
 
-1. **Compile.** The compiler (`clang++` or `g++`) reads *one* `.cc` file at a
-   time and translates it into an **object file** (`.o`) — machine code, but
-   *incomplete*: it still has holes where it calls functions defined in other
-   files. Sixty source files means sixty object files, each compiled on its
-   own, in ignorance of the others.
-2. **Link.** The linker takes all those object files and stitches them
-   together — filling every hole with the address of the function it needs —
-   into a single runnable **executable**.
+1. **Compile.** The compiler (`clang++` or `g++`) translates *one* `.cc` file
+   at a time into an **object file** (`.o`): machine code with holes where it
+   calls functions defined in other files.
+2. **Link.** The linker stitches the object files together, filling every
+   hole with the address it needs, into one runnable **executable**.
 
-So the whole story is: *many `.cc` → many `.o` (compile) → one program
-(link).* Every build system, no matter how fancy, is just automating those
-two steps.
-
-## Why not just type the compiler commands yourself?
-
-You could. For one file, `clang++ hello.cc -o hello` is the whole build. But
-SeeAI has ~90 source files and two dozen test programs. Typing ninety compile
-commands and then a link command by hand, every time you change one line,
-would be miserable and error-prone. Worse, if you change *one* file, you'd
-want to recompile only *that* file and re-link — not redo all ninety.
-
-A **build system** is a program that knows the list of files, the commands,
-and (sometimes) which outputs are stale, so `build` becomes one word instead
-of ninety commands. SeeAI gives you two, and they produce the identical
-result.
+*Many `.cc` → many `.o` → one program.* For one file,
+`clang++ hello.cc -o hello` is the whole build; every build system, however
+fancy, automates those two steps for many, so `build` is one word instead of
+a hundred commands.
 
 ## What's actually in this folder
 
-Almost nothing here is source code. This directory is mostly the *output* of
-a build — the `.o` object files and the `seeml_*` executables land here — and
-all of that is git-ignored, because it's regenerated, never edited. **The one
-file you'd ever open is `build.sh`.** (The other build system, CMake, is
-driven by `CMakeLists.txt` up in the repository root.)
+The `.o` files and executables land here, git-ignored: regenerated, never
+edited. **The one file you'd ever open is `build.sh`.** (CMake is driven by
+`CMakeLists.txt` in the repository root.)
 
 ```
 build/
-  build.sh              the CMake-free build (the only tracked file here)
-  *.o                   compiled object files      ── generated, git-ignored
-  seeml-update-compile  the compiler CLI           ── generated
-  seeml-seeu-dump       the plan disassembler      ── generated
-  seeml_*_test          one executable per suite   ── generated
+  build.sh              the CMake-free build (tracked, with this README)
+  *.o                   object files                       ── generated
+  seeml-update-compile  the compiler                       ── generated
+  seeml-seeu-dump       the plan disassembler              ── generated
+  seeml-abi             the ABI manifest generator         ── generated
+  seeml-tokenize        the core's tokenizer over an SMF   ── generated
+  seeml-plan-probe      one plan section, every write traced ── generated
+  seeml-model-update    the device's runner, disk mode     ── generated
+  seeml-bench           the benchmark harness (SEEML_BENCH=1 only)
+  seeml_*_test          one executable per suite           ── generated
 ```
 
 ## The two ways to build
 
-**Option A — `build.sh` (no tools required).** A plain shell script. It needs
-nothing but a C++ compiler — no build tool installed at all. Read it top to
-bottom and you see *every* command it runs: it compiles each `.cc` into a
-`.o`, groups the object files into the three libraries the project is made of,
-then links the tools and every test suite. It is deliberately transparent —
-when a build breaks on some unfamiliar machine, the entire build is one file
-you can read.
+**Option A — `build.sh` (no tools required).** A plain shell script that needs
+nothing but a C++ compiler. Read it top to bottom and you see *every* command:
+each `.cc` compiled into a `.o`, then the tools and every suite linked. When a
+build breaks on an unfamiliar machine, the whole build is one file you can
+read.
 
 ```bash
 sh build/build.sh
 ```
 
 **Option B — CMake (the industry standard).** CMake reads `CMakeLists.txt`,
-figures out the compile/link commands for *your* platform and compiler, and
-writes them out for a tool like `make` or `ninja` to run. It does the things a
-hand-written script won't: rebuild only what changed, integrate with IDEs and
-debuggers, run the test suite through `ctest`, and switch on the sanitizer and
-fuzzing builds used in CI.
+works out the commands for *your* platform, and hands them to `make` or
+`ninja`. It rebuilds only what changed, integrates with IDEs, runs the suites
+through `ctest`, and carries the sanitizer and fuzzing builds CI uses.
 
 ```bash
 cmake -S . -B build-cmake      # -S = source dir, -B = where to put the build
@@ -77,42 +60,47 @@ cmake --build build-cmake -j   # -j = compile files in parallel
 ctest --test-dir build-cmake   # run every test suite
 ```
 
-(Note the CMake build goes in a *separate* `build-cmake/` directory. Keeping
-generated files out of your source tree — an "out-of-source build" — is a
-convention worth adopting: you can delete the whole thing to start clean, and
-never accidentally commit a build artifact.)
+The *separate* `build-cmake/` directory is an "out-of-source build": delete
+it to start clean, and never commit an artifact.
+
+## Switches
+
+`build.sh` reads its switches from the environment, where empty, `0`,
+`off`, `false`, `no` and `n` (any case) are off and anything else is on.
+CMake takes the same names as `-D<name>=ON`, plus two of its own.
+
+| switch | what it does |
+|---|---|
+| `CXX` (`build.sh`; default `c++`) | the compiler to use |
+| `SEEML_BENCH` | compiles the runtime with the per-phase step clock and links `seeml-bench` |
+| `SEEML_ACCELERATE` | Apple hosts: the CPU backend runs a relaxed plan's f32- and int8-weight GEMMs on Accelerate |
+| `SEEML_NO_METAL` | Apple hosts: build the Metal backend's stub instead of the backend |
+| `-DSEEML_SANITIZE="address;undefined"` or `thread` | CMake only: the sanitizer builds |
+| `-DSEEML_FUZZ=ON` | CMake only, clang: builds the libFuzzer harness `seeml_fuzz_formats` and instruments every target |
 
 ## Reading a compile command
 
-Every compile in `build.sh` uses the same flags. They're worth knowing:
+Every compile in `build.sh` uses the same flags:
 
 | flag | what it does |
 |---|---|
-| `-std=c++23` | use the 2023 C++ standard (the codebase relies on `std::expected`) |
-| `-I.` | look for `#include "..."` files starting at the repository root |
-| `-O2` | optimize the machine code (level 2 — a good speed/compile-time balance) |
-| `-Wall -Wextra` | turn on warnings — the compiler telling you about likely mistakes |
-| `-Werror` | treat every warning as a hard error, so none can be ignored |
-| `-pthread` | enable threads (the runtime parallelizes its kernels) |
-| `-c` | *compile only* — stop after making the `.o`, don't link yet |
-| `-o NAME` | name the output file |
+| `-std=c++23` | the 2023 C++ standard (the code relies on `std::expected`) |
+| `-I.` | look for `#include "..."` files from the repository root |
+| `-O2` | optimize (a good speed/compile-time balance) |
+| `-Wall -Wextra -Wold-style-cast` | warnings: the compiler pointing at likely mistakes |
+| `-Werror` | every warning is a hard error, so none can be ignored |
+| `-pthread` | threads (the runtime parallelizes its kernels) |
+| `-DSEEML_SOURCE_DIR=...` | the repository's path, for tests that read checked-in files |
+| `-c` / `-o NAME` | compile only, don't link yet / name the output |
 
 ## After it builds
 
-Every test suite is its own executable; run one directly:
-
-```bash
-./build/seeml_pass_manager_test
-```
-
-The two tools are here too — `./build/seeml-update-compile` and
-`./build/seeml-seeu-dump`.
+Every suite is its own executable: `./build/seeml_pass_manager_test`.
 
 ## Where to go next
 
-This is *building the compiler*. A different, later build appears once the
-compiler runs: the update package it emits contains *its own* generated
-`build.sh` that compiles the vendored runtime on the device — that flow, and
-every command-line flag, is in **[docs/usage.md](../docs/usage.md)**. The two
-build systems here mirror each other file-for-file; the test tree they compile
-is mapped in [test/README.md](../test/README.md).
+This is *building the compiler*. The update package it emits carries *its
+own* generated `build.sh`, which compiles the vendored runtime on the device —
+that flow, and every command-line flag, is in
+**[docs/usage.md](../docs/usage.md)**. The test tree these drivers compile is
+mapped in [test/README.md](../test/README.md).
