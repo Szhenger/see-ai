@@ -2,96 +2,104 @@
 
 ## Why bytes, and how to read this document
 
-Every artifact SeeAI produces or consumes — models, corpora, plans, checkpoints — is a binary file with a fixed, documented layout. Why binary, when JSON exists? Because these files are mostly *tensors* — n-dimensional arrays of floats, millions of them — and because the device-side loader must be tiny, allocation-conscious, and paranoid. A format you can parse with bounds-checked `memcpy` is a format you can *prove* things about.
+Every artifact SeeAI produces or consumes — models, corpora, plans, checkpoints — is a binary file with a fixed layout. Why binary, when JSON exists? Because these files are mostly *tensors* — millions of floats — and the device-side loader must be tiny and paranoid. A format you can parse with bounds-checked `memcpy` is a format you can *prove* things about. Three conventions apply everywhere:
 
-Before the individual formats, three conventions that apply everywhere, each worth understanding once:
-
-- **Little-endian, always.** A multi-byte integer like `0x31464D53` is stored least-significant byte first. Rather than swap bytes on big-endian machines, the loaders simply refuse to compile there (`static_assert`) — a deliberate simplification: every target SeeAI cares about is little-endian, so byte-swapping code would be untested dead weight.
-- **Packed layouts.** Every multi-byte integer is packed without padding; where a C struct is shown, it is `#pragma pack(1)` and part of the ABI. Normally compilers insert invisible padding between struct fields for alignment; packing turns the struct into an exact byte-for-byte contract, so `sizeof` is the wire size and a `static_assert` can pin it forever.
-- **Magic numbers.** Each format opens with a four-byte signature — read the little-endian `u32` as ASCII and you get the name back (`"SMF1"`, `"SDS1"`, `"SEEU"`, `"SEKP"`). It's the file introducing itself, and it means a mix-up (feeding a corpus where a model belongs) dies on byte 0 with a clear message, not on byte 40,000 with a weird one.
+- **Little-endian, always.** `0x31464D53` is stored least-significant byte first. Rather than swap bytes on big-endian machines, the readers refuse to compile there (`static_assert`): every target is little-endian, so byte-swapping code would be untested dead weight.
+- **No padding.** A compiler normally inserts invisible padding between struct fields. Here the file headers are `#pragma pack(1)` structs, and `SmtkHead`, `PlanMetadata` and `LedgerEntry` put every field on its natural alignment anyway, so `sizeof` is the wire size, pinned by a `static_assert`.
+- **Magic numbers.** Each format opens with four bytes that read as its name (`"SMF1"`, `"SDS1"`, `"SEEU"`, `"SEKP"`), so a corpus fed where a model belongs dies on byte 0 with a clear message, not on byte 40,000 with a weird one.
 
 ## One statement per plane, checked by machine
 
-Every layout below is declared twice — once in the C++ headers, once in `tool/seeml/formats.py` for the build-host tools — and never a third time. The two are held together without anyone remembering to: `seeml-abi` prints the C++ side's magics, versions, enums and packed-struct offsets as JSON; that output is committed as `tool/seeml/abi.json`; CI regenerates it and fails on a diff; and `test/tool/formats_test.py` compares every Python declaration with it. Changing a format is therefore a three-step edit that cannot be half done: the header, `formats.py`, and `build/seeml-abi > tool/seeml/abi.json`. `seeml-seeu-dump --json` is the same idea for whole plans: the C++ decode as data, compared field for field with the Python reader on freshly compiled plans.
+Every layout is declared twice — in the C++ headers and in `tool/seeml/formats.py`. `seeml-abi` prints the C++ side's magics, versions, enums and struct offsets as JSON, committed as `tool/seeml/abi.json`; CI regenerates it and fails on a diff, and `test/tool/formats_test.py` compares `formats.py` with it. So a format change is a three-step edit: the header, `formats.py`, and `build/seeml-abi > tool/seeml/abi.json`. `seeml-seeu-dump --json` does the same for whole plans, against the Python reader.
+
+The manifest holds every magic, version and floor, the enums and flag values, and every field (name, offset, size) of the SEEU and SEKP structs. Of the SDS and SMTK heads it holds the sizes, not the field order; and it does not hold the default normalization epsilon, the relaxed-opcode tuples (`RELAXED_ATTENTION_OPCODES` omits 57), most per-feature version constants, `DATA_FLAGS_MASK`, the attention stats constants or the probe trace's records. Those agree by review only.
+
+## Versions: what a reader accepts, what a writer writes
+
+Each reader accepts a range of versions, so a deployed fleet is not stranded by a format change. An **additive** change — a new opcode, flag bit or field in bytes that were zero, zero meaning "absent" — raises the current version. A **semantic break** — a field that changes meaning — raises the oldest readable one: misreading an old file is worse than refusing it. A file *newer* than its reader is refused, since forward compatibility cannot be proven, and a feature *below* the version that introduced it is corruption, refused by name.
+
+```
+format  current  reads   writers write
+SMF     v7       v1-v7   tool/export_model.py: the lowest version that carries
+                         the model (3, 4, 5, 6, or 7 with a tokenizer);
+                         SaveSmf (compiler/frontend/egressor/model_writer.cc):
+                         6, or 7 with a tokenizer
+SDS     v3       v1-v3   token corpus 2, feature corpus 1; either is 3 when
+                         it names a tokenizer, a token corpus also when masked
+SEEU    v27      v4-v27  the compiler: 26, or 27 when the plan carries opcode 58
+SEKP    v6       v6      6
+```
 
 ## First, a word about hashes
 
-Several formats below carry 64-bit hashes, so let's establish what they are and — just as important — what they are *not*.
-
-The workhorse is **FNV-1a**, a classic non-cryptographic hash chosen for being almost embarrassingly simple:
+Several formats carry 64-bit hashes; what are they, and what are they *not*? The workhorse is **FNV-1a**, a classic non-cryptographic hash, almost embarrassingly simple:
 
 ```
 h = 0xcbf29ce484222325                    (the "offset basis")
 for each byte b:  h = (h XOR b) × 0x100000001b3   (the "FNV prime")
 ```
 
-Two constants, one XOR, one multiply per byte. Any single flipped bit avalanches through the multiplications and changes the digest — which is exactly the property needed to detect *corruption*.
+Any flipped bit avalanches through the multiplications and changes the digest — exactly what detecting *corruption* needs.
 
-For whole-model identity there's a faster sibling, **`ContentHash64`** (`source/identity/hash.h`), which fixes FNV's one weakness — it's inherently serial, one byte after another — with two layers of parallelism:
+For whole-file identity there is a faster sibling, **`ContentHash64`** (`source/identity/hash.h`), which fixes FNV's one weakness — it is serial — twice over. **Striping:** eight FNV lanes, byte i feeding lane i mod 8, each seeded differently (the offset basis XOR a multiple of a golden-ratio constant), keep a core's pipeline full. **Chunking:** 1 MiB chunks hashed in parallel, their digests folded *in chunk order* with the total length; the boundaries depend on the size, never the thread count, so the digest is the same on one core or eight. It deliberately does **not** equal `Fnv1a64` of the same bytes; a version says which a field uses (SEEU v3 and v4, SEKP v3). A plan's seal, `PlanSelfHash`, is the chunked form over the plan with the seal field at zero.
 
-1. **Striping (instruction-level):** run 8 independent FNV lanes, byte i feeding lane i mod 8, each lane seeded differently (the offset basis XOR a golden-ratio multiple, so lanes never collide). Eight independent multiply chains keep a modern core's pipeline full — roughly 8× the throughput of the serial loop.
-2. **Chunking (thread-level):** split the input into 1 MiB chunks, hash each chunk (with the striped kernel) in parallel, then fold the per-chunk digests together *in chunk order*, finishing with the total length. Because chunk boundaries depend only on the input *size* — never the thread count — the digest is bitwise-identical on one core or eight, in keeping with SeeAI's determinism rule ([runtime.md](runtime.md)).
+The caveat, as bluntly as possible: **these hashes detect accidents, not adversaries.** There are no keys and no signatures. They answer "is this the same file, uncorrupted?" — never "do I trust whoever sent this?" Authenticate plans in your update transport (TLS, signed manifests — whatever your deployment already uses).
 
-Note that `ContentHash64` of some bytes deliberately does **not** equal plain `Fnv1a64` of the same bytes — they are distinct identity contracts, and the format version bumps below track which one a field uses.
+### The numerics certificate and its attestation
 
-Now, the caveat, stated as bluntly as possible: **these hashes detect accidents, not adversaries.** FNV is trivially forgeable by anyone who wants to; there are no keys and no signatures here. SeeAI's hashes answer "is this the same file, uncorrupted?" — never "do I trust whoever sent this?" Authenticate plans in your update transport (TLS, signed manifests — whatever your deployment already uses for software updates).
+One rule leans on the plan's seal, and shares its caveat. *Relaxed* instructions (`kFlagRelaxed`, from `--precision certified-bf16`) permit a backend another rounding or summation order ([runtime.md](runtime.md)), so such a plan ships only beside a granted **numerics certificate** (`numerics_certificate.json`, from `tool/certify_numerics.py`) that measured the difference on the plan's own operands. It hashes the plan, so it cannot live inside it.
 
-**One rule leans on the plan's seal, and it is held to the same caveat: the relaxed gate (F2 #206).** A plan that carries relaxed instructions (`kFlagRelaxed`, `--precision certified-bf16`) ships only under a granted numerics certificate. The certificate is checked where the package is **built** — in full by `tool/pack_update.py` (the JSON: digest, plan SHA-256, the verdict re-derived from the recorded evidence — every enforced site's observed error and the free run's deviations against the recorded tolerances, the gate verdicts equal — covered sites, tolerance ceilings, the evidence-steps floor), and by the package's own `build.sh`, which has no JSON parser and instead requires `numerics_certificate.attest` to be exactly the one line `seeml-numerics-certificate v1 granted plan-sha256=<hex> plan-seal=<hex16> certificate-sha256=<hex>` recomputed from the plan's bytes, the plan's seal and the certificate file's bytes. A build that passes compiles the plan's seal (`PlanHeader::plan_hash`) into the runner (`-DSEEML_CERTIFIED_PLAN_HASH`). What the **device** enforces is that binding and nothing more: at load, a plan with at least one relaxed instruction is refused unless its seal is the one the binary was built with — embedded, mapped from beside the binary, or named by `--plan` alike; an exact plan is unaffected. The binding lives in the binary, not in the plan, because a certificate hashes the plan and so cannot sit inside it; there is no plan-format change and no version bump. It follows that a recompile, which changes the seal, voids both the certificate and the binary's permit: re-certify and rebuild. This gate enforces the doctrine that relaxed arithmetic never runs without a certificate having been checked at build time — against accident and against a plan file swapped beside the binary or on the command line. It is not a defence against an adversary: the seal is a 64-bit non-cryptographic hash, so someone who can forge a seal collision, or who can simply rebuild the binary (with any hash they like), is not stopped by it, and the device never sees the certificate itself. Nor is the certificate or its attestation keyed: someone who writes a document with consistent evidence, or the attestation line, by hand passes the build-time check.
+- **Where the package is built,** `tool/pack_update.py` holds the certificate to the plan (`check_certificate`): schema and self-digest; the plan's SHA-256 (the corpus's and source model's are checked only by `certify_numerics.py verify --corpus/--source`); a `granted` verdict **re-derived from its own evidence** — each enforced site's error and the free run's deviations within the recorded tolerances, the gate's verdict equal in both arms; a site for every relaxed instruction; tolerances positive, finite and within their ceilings (site 1e-4, relaxed GEMM 2⁻⁷, loss 1e-2); a free run of at least 2 steps.
+- **The attestation.** Beside a granted certificate, `certify` (and `pack_update.py`, after its check) writes `numerics_certificate.attest`, one line: `seeml-numerics-certificate v1 granted plan-sha256=<hex> plan-seal=<hex16> certificate-sha256=<hex>`. The package's `build.sh`, which cannot parse JSON, recomputes that line from the plan, its seal and the certificate, compares it whole, and only then compiles the seal (`PlanHeader::plan_hash`) into the runner as `-DSEEML_CERTIFIED_PLAN_HASH`.
+- **The device** enforces that binding and nothing more: a plan with a relaxed instruction loads only if its seal is the one the binary was built with ([runtime.md](runtime.md)). A recompile changes the seal: re-certify and rebuild.
+
+This defends against accident: a stale, edited or mismatched certificate, or a plan swapped beside the binary or named by `--plan`. Not against an adversary: the seal is a 64-bit non-cryptographic hash, so whoever can forge a collision, or rebuild the binary, is not stopped; the device never sees the certificate; and neither certificate nor attestation is keyed — both can be written by hand.
 
 ## SMF — SeeAI Model Format (`.smf`, v7)
 
-The dependency-free model container consumed by `seeml-update-compile` (source and teacher models), produced by `tool/export_model.py`. It answers exactly two questions: *what are the tensors?* and *what is the computation graph over them?*
+The dependency-free model container `tool/export_model.py` produces and `seeml-update-compile` consumes (source and teacher models). It answers two questions: *what are the tensors?* and *what is the computation graph over them?*
 
 ```
 u32 magic  "SMF1" (0x31464D53)
-u32 version         1..7 accepted; both writers emit the lowest version
-                    that can carry the model (3, 4, 5, 6, or 7 with a
-                    tokenizer section)
-u32 num_tensors
-u32 num_ops
-str input_name      (str = u16 length + bytes, no terminator)
-str output_name
-u64 seq_len         (v3+) rows per sequence; 0 = non-sequential
-u64 tokenizer_offset (v7+) absolute offset of the tokenizer section, 0 = none
-u64 tokenizer_size   (v7+) its byte size; the section is an opaque blob laid
-                    out like a payload (64-aligned, after the metadata,
-                    overlapping nothing) that source/tokenizer/ defines; its
-                    ContentHash64 is the tokenizer identity (SDS v3, plan v22)
+u32 version; u32 num_tensors; u32 num_ops
+str input_name; str output_name   (str = u16 length + bytes, no terminator)
+u64 seq_len          (v3+) rows per sequence; 0 = non-sequential
+u64 tokenizer_offset (v7+) absolute offset of the tokenizer section; 0 = none
+u64 tokenizer_size   (v7+) its byte size
 tensors[num_tensors]:
-  str  name
-  u8   rank
-  u8   flags        bit0 = constant (weight); else graph I/O
-  i64  dims[rank]   -1 = dynamic batch (non-const tensors only)
-  u64  data_offset  absolute file offset of the f32 blob (0 if not constant)
-  u64  byte_size    must equal volume × 4 for constant tensors
-data section: each constant tensor's f32 blob at its 64-aligned offset
-ops[num_ops] (topologically ordered):
-  u8   kind         0 MatMul  1 AddBias  2 Relu
-                    3 Gelu    4 Silu     5 Mul    6 LayerNorm    (v2)
-                    7 Add     8 RmsNorm  9 Rope   10 Attention   (v3)
-                    11 Embedding                                  (v4)
-  str  name
-  u8   num_inputs
-  str  inputs[num_inputs]
-  str  output
-  u32  attr0        (v3+) num_heads for Rope/Attention, else 0
-  u32  attr1        (v5+) Rope: rotary base θ as IEEE-754 f32 bits (0 = 10000); else 0
-  u32  attr2        (v6+) LayerNorm / RmsNorm: epsilon as IEEE-754 f32 bits (0 = 1e-5); else 0
+  str name; u8 rank
+  u8  flags          bit 0 = constant (a weight); else graph I/O
+  i64 dims[rank]     -1 = dynamic batch (a non-constant's leading dim only)
+  u64 data_offset    absolute offset of the f32 payload (0 if not constant;
+                     readers ignore it there)
+  u64 byte_size      volume × 4 for a constant
+ops[num_ops], topologically ordered:
+  u8  kind           0 MatMul  1 AddBias  2 Relu
+                     3 Gelu    4 Silu     5 Mul    6 LayerNorm    (v2)
+                     7 Add     8 RmsNorm  9 Rope   10 Attention   (v3)
+                     11 Embedding                                  (v4)
+  str name; u8 num_inputs; str inputs[num_inputs]; str output
+  u32 attr0          (v3+) num_heads for Rope / Attention; 0 elsewhere (unchecked)
+  u32 attr1          (v5+) Rope: rotary base θ, f32 bits (0 = 10000); 0 elsewhere
+  u32 attr2          (v6+) LayerNorm / RmsNorm: epsilon, f32 bits (0 = 1e-5;
+                     else finite, positive); 0 elsewhere
+tokenizer section    (v7) 64-aligned
+payloads             each constant tensor's f32 data, 64-aligned
 ```
 
-Op signatures: `MatMul(x, W)`, `AddBias(x, b)`, unary activations `(x)`, `Mul(x, y)` / `Add(x, y)` (same shape), `LayerNorm(x, gamma, beta)` and `RmsNorm(x, gamma)` over the last dim, `Rope(x)` (rotary position embedding), and causal `Attention(q, k, v)` (v3, with model-level `seq_len`), plus `Embedding(tokens, table)` (v4). For a token-native model, the graph input is a rank-1 dynamic (`{-1}`) non-const tensor meaning i32 token ids, consumed *only* by embedding ops that gather rows of a constant `[vocab, dim]` table.
+The metadata comes first, then the tokenizer section and the payloads, each proven 64-aligned, after the metadata, overlapping nothing. A nonzero `attr1` or `attr2` on a kind that does not define it is refused. The versions: v2 adds kinds 3–6; v3 kinds 7–10, `seq_len` and `attr0`; v4 kind 11 and the token-id input; v5 `attr1`; v6 `attr2`; v7 the tokenizer words and section. A file without `attr1` or `attr2` means base 10000 and epsilon 1e-5.
 
-A few design choices worth noticing:
+Op signatures: `MatMul(x, W)`, `AddBias(x, b)`, unary activations `(x)`, `Mul(x, y)` / `Add(x, y)` (same shape), `LayerNorm(x, gamma, beta)` and `RmsNorm(x, gamma)` over the last dim, `Rope(x)`, causal `Attention(q, k, v)` over `seq_len` rows, and `Embedding(tokens, table)`. A token-native model's input is a rank-1 dynamic (`{-1}`) non-constant of i32 token ids, read *only* by embedding ops gathering rows of a constant `[vocab, dim]` table. Three design choices worth noticing:
 
-- **Strings are length-prefixed** (u16 + bytes, no NUL terminator). A parser reading length-prefixed strings can bounds-check *before* reading; a parser scanning for terminators can run off the end. This is the safer of the two classic conventions, chosen on purpose.
-- **Ops must arrive topologically ordered** — every input produced before it's consumed. This moves a whole class of work (dependency resolution) out of every loader and into the single writer, and turns the loader's check into a linear scan ([compiler.md](compiler.md)).
-- **Data offsets are absolute and 64-byte aligned.** Aligned so a mapped tensor starts on a cache line; *absolute* for a deeper reason: the offset of every weight is preserved through the entire compilation and lands in the plan's emit table — it is literally the patch address that commit uses to apply `W′ = W + Δ` to this very file. The format is designed for being *updated in place*, not just read.
+- **Strings are length-prefixed**, so a parser bounds-checks *before* reading; one scanning for a terminator can run off the end.
+- **Ops arrive topologically ordered**: dependency resolution moves from every reader into the writer, and the reader's check is a linear scan ([compiler.md](compiler.md)).
+- **Data offsets are absolute and 64-byte aligned** — aligned so a mapped tensor starts on a cache line, *absolute* because each survives compilation into the plan's emit table as the address where commit applies `W′ = W + Δ` to this very file. The format is designed to be *updated in place*.
 
-`LoadSmf` records the whole file's `ContentHash64` as the model's identity; the compiled plan carries it, and commit refuses any file that doesn't match.
+`LoadSmf` records the file's `ContentHash64` as the model's identity; the plan carries it, and commit refuses any file that does not match.
 
 ### The tokenizer section (SMTK, v7)
 
-A v7 file may carry its tokenizer: the bytes at `tokenizer_offset` are one self-describing blob (`source/tokenizer/tokenizer_format.h`) the exporter writes from the checkpoint's own `tokenizer.json` and `tokenizer_config.json`, and the compiler's tokenizer is instantiated from — and from nothing else; no `--tokenizer` flag exists. Its `ContentHash64` is the tokenizer identity every corpus is bound to (SDS v3 `tokenizer_hash`, plan v22 `tokenizer_hash`).
+A v7 file may carry its tokenizer: one self-describing blob (`source/tokenizer/tokenizer_format.h`) the exporter writes from the checkpoint's own `tokenizer.json` and `tokenizer_config.json`. The compiler's tokenizer is built from it alone; no `--tokenizer` flag exists. Its `ContentHash64` is the identity every corpus is bound to (SDS v3 and plan v22 `tokenizer_hash`).
 
 ```
 u32 magic "SMTK"; u32 version (1)
@@ -107,7 +115,7 @@ merges[num_merges]:   u32 a, u32 b, u32 c   in rank order; c's bytes are a's the
 special[num_special]: u32 id              split before the pattern, longest match first
 ```
 
-The core implements one family — byte-level BPE with the GPT-2 pattern, optionally preceded by the Digits splitter, special tokens split first — and refuses every other construct by name on both planes: the exporter will not write a normalizer, an explicit `Split` pattern, byte fallback, an unknown token or a non-BPE model, and the reader will not take a kind, pre-tokenizer or flag it does not run. The encoder is proven against the reference tokenizer at export (`tool/export_model.py --tokenizer-parity`, over `test/fixtures/tokenizer/adversarial.txt`, through `seeml-tokenize`), and the section's vocabulary must be the embedding table's rows and the head's width (topology refuses otherwise).
+The fixed head, through `chat_template_len`, is 52 bytes. The core implements one family — byte-level BPE with the GPT-2 pattern, optionally after the Digits splitter, special tokens first — and both planes refuse every other construct by name: the exporter writes no normalizer, explicit `Split` pattern, byte fallback, unknown token or non-BPE model, and the reader takes no kind, pre-tokenizer or flag it does not run. The encoder is proven against the reference tokenizer at export (`tool/export_model.py --tokenizer-parity`, over `test/fixtures/tokenizer/adversarial.txt`, through `seeml-tokenize`), and the vocabulary must be the embedding table's rows and the head's width.
 
 ## SDS — SeeAI Dataset (`.sds`, v3)
 
@@ -116,77 +124,255 @@ The corpus container — deliberately the simplest format in the family, because
 ```
 u32 magic "SDS1"; u32 version (1, 2 or 3)
 u64 num_samples; u64 input_dim
-u32 label_kind    0 none | 1 class index (i32) | 2 dense (f32[label_dim])
-u32 input_kind    v2: 0 = f32 feature rows | 1 = i32 token records
-                  (this word was padding in v1, always 0)
+u32 label_kind      0 none | 1 class index (i32) | 2 dense (f32[label_dim])
+u32 input_kind      (v2) 0 = f32 feature rows | 1 = i32 token records
+                    (padding in v1, must be 0)
 u64 label_dim
 u64 tokenizer_hash  (v3) the SMF tokenizer section the ids came from; 0 = none
 u32 flags           (v3) bit 0 = token records carry a loss mask
-u32 reserved        (v3) must be 0
-u64 reserved        (v3) must be 0
+u32 reserved; u64 reserved   (v3) must be 0
 records[num_samples]:
   input_kind 0: f32 input[input_dim], then the label
   input_kind 1: i32 tokens[input_dim + 1] and NO stored label — one
-                sequence per record; inputs are tokens[0..S) and the
-                next-token class labels are the shifted view tokens[1..S],
-                derived at serving time (label_kind must be 1);
+                sequence per record; inputs are tokens[0..S), the
+                next-token class labels the shifted view tokens[1..S],
+                derived at serving time (label_kind 1, label_dim 0);
                 under the mask flag, then u8 mask[S] padded to 4 bytes:
                 1 where the next token is a loss target, 0 where the
                 feeder stages the label -1 the masked loss ignores
                 (every record keeps at least one target)
 ```
 
-The sample section fills the file exactly: a writer that appended bytes, or a file cut short, is refused rather than read around (the review's F19). A writer emits the lowest version that carries its content, so a plain token corpus is still the v2 file it always was; naming a tokenizer or carrying a mask makes it v3, and a plan bound to a tokenizer (v22) refuses a corpus whose hash differs — the ids would mean other strings.
+A 40-byte header (64 from v3), then fixed-size records — so sample k lives at a *computable* offset, no index needed. `label_kind` covers the three training modes: a class index for cross-entropy, a dense vector for regression with MSE, none for distillation, where the teacher provides the target. Token corpora shuffle, split and replay whole records, so no sequence is ever cut or mixed. v2 gives v1's padding word meaning as `input_kind`; v3 adds the 24-byte tail. Refused:
 
-A 40-byte header (64 bytes from v3), then fixed-size records — which means sample k lives at a *computable* offset, no index needed. `label_kind` covers the three training modes: `1` (a class index) for cross-entropy, `2` (a dense vector) for regression/MSE — predicting continuous values rather than classes, `0` (no label at all) for distillation, where the teacher model provides the target. The `u32` after `label_kind` was header padding in v1; v2 gives it meaning as `input_kind`, so old files (always zero there) still read correctly. Token corpora (input_kind 1) shuffle, split, and replay at record (sequence) granularity, so no sequence is ever cut or mixed.
+- a file the records do not fill exactly — appended bytes or a short file are refused, not read around;
+- a negative token id, an unknown flag bit, a mask without token records, a nonzero reserved word;
+- under a plan bound to a tokenizer (v22), a corpus naming another section, whose ids would mean other strings (one naming none is taken on its geometry).
 
 ## SEEU — Update Plan (`.seeu`, v27)
 
-The star of the show: the fully AOT-compiled update. One file containing three instruction streams (train / eval / merge) — four under gradient accumulation, when the train section is the grad program and a step section holds the optimizer program — the frozen weights, the persistent segment's initial image, and the emit table — every section addressed by a single `PlanHeader` at offset 0 (authoritative definition: `source/plan/schema.h`; every section 64-byte aligned). Versioning is additive: see the version history below (currently v27).
+The star of the show: the fully compiled update. One file holds four instruction streams — **train**, **eval** (forward and loss, for the validation gate), **merge**, and under gradient accumulation **step** (the optimizer alone; train then computes gradients only) — with the frozen weights (*rodata*), the initial image of the arena's persistent segment, and the emit table. A `PlanHeader` at offset 0 addresses every section, each 64-byte aligned; the definition is `source/plan/schema.h` (currently v27).
 
-Key header fields:
+### The header
 
-| field | meaning |
-|---|---|
-| `plan_hash` | `PlanSelfHash` (chunked-parallel FNV-1a) of the whole blob with this field zeroed; verified on load |
-| `source_model_hash` | `ContentHash64` of the source `.smf`; commit refuses other files (0 = unbound) |
-| `arena_size`, `persistent_size` | the single device allocation, and its checkpointable prefix |
-| `input_ref/floats`, `label_ref/bytes/kind`, `loss_ref` | the I/O slots — where the feeder writes and the engine reads |
-| `train/eval/merge_instr_offset/count` | the three programs; eval is the forward+loss program for validation gating |
-| `rodata_offset/size`, `persist_init_offset/size` | frozen weights; initial adapter/moment image |
-| `emit_table_offset`, `emit_count` | the patch map (below) |
-| `lr, beta1, beta2, eps, weight_decay` | optimizer hyperparameters, read at dispatch |
-| `lr_schedule, warmup_steps, min_lr_factor` | runtime LR schedule (0 = constant, 1 = cosine with warmup; any other value is refused at load, as an `optimizer_kind` other than 0 = SGD or 1 = AdamW is) |
-| `clip_norm` | informational; clip instructions are baked into the stream |
-| `grad_accum_steps`, `step_instr_offset/count` | gradient accumulation (v9): the micro-batches folded into one optimizer step (0 or 1 = none) and the step program, present exactly when the count is above 1; the count is at most `kMaxGradAccumSteps` = 65,536 (#223) — one step runs the train program that many times and a stop is polled only between steps, so a larger count is refused at load by name (`plan grad_accum_steps N exceeds the bound of 65536`), and the recipe's `grad_accum` holds the same maximum. A load-contract rule, not a format change: the version is unchanged, and no setting the tree measures accumulates more than 4 |
-| `gemm_tile_k`, `gemm_tile_n` | the CPU blocked-GEMM tile geometry (v11) the compiler decided from the offline tuner's host-keyed table or `--gemm-tiles`; 0 = the runtime's compiled-in default; throughput only, never bits (the K tile must be a multiple of 4) |
+320 bytes; a version marks a field carved later from bytes that were zero.
 
-Notice the "zeroed field" trick in `plan_hash`: you can't hash a file that contains its own hash (the act of writing the digest would change it), so the digest is computed with that one field held at zero, then patched in. The verifier replays the same convention.
+```
+off  type   field                       meaning
+  0  u32    magic                       "SEEU" (0x55454553)
+  4  u32    version                     4..27
+  8  u64    arena_size                  the one device allocation, bytes
+ 16  u64    persistent_size             its checkpointed prefix (adapters, moments)
+ 24  u64×2  input_ref, input_floats     the input slot; batch × width floats
+ 40  u64×2  label_ref, label_bytes      the label slot; bytes per batch
+ 56  u32    label_kind                  0 none, 1 class indices (i32), 2 dense f32
+ 60  u32    optimizer_kind              0 SGD, 1 AdamW (any other word refused)
+ 64  u64    loss_ref                    the scalar loss slot
+ 72  u64×2  train_instr_offset, _count
+ 88  u64×2  merge_instr_offset, _count
+104  u64×2  rodata_offset, _size        frozen weights (student, and teacher)
+120  u64×2  persist_init_offset, _size  the image copied to the arena's start
+136  u64×2  emit_table_offset, emit_count
+152  f32×5  lr, beta1, beta2, eps,      each finite: lr > 0, betas in [0, 1),
+            weight_decay                eps > 0, weight decay ≥ 0
+172  u32    gemm_tile_k            v11  CPU GEMM K tile (multiple of 4; 0 = default)
+176  u64    batch                       rows per step (nonzero)
+184  u64    default_steps               steps of a run given no count
+192  u64×2  eval_instr_offset, _count
+208  u64    source_model_hash           ContentHash64 of the source .smf; 0 = unbound
+216  u64    plan_hash                   the seal (PlanSelfHash, this field zero)
+224  u32    lr_schedule                 0 constant, 1 cosine with warm-up (else refused)
+228  u32    gemm_tile_n            v11  CPU GEMM N tile (0 = default)
+232  u64    warmup_steps
+240  f32    min_lr_factor               the cosine floor, in [0, 1]
+244  f32    clip_norm                   finite, ≥ 0; informational (clipping is in the stream)
+248  u32    input_kind             v7   0 f32 feature rows, 1 i32 token ids
+252  u32    grad_accum_steps       v9   micro-batches per step (0, 1 = none; ≤ 65,536)
+256  u64    seq_len                v7   rows per sequence
+264  u64    step_instr_offset      v9   the step program
+272  u64    step_instr_count       v9
+280  u64    tokenizer_hash         v22  the SMF tokenizer section's hash; 0 = unbound
+288  u64    corpus_hash            v22  the canonical corpus compiled over
+296  u64    split_seed             v22  the held-out split's seed
+304  u64    val_split_hash         v22  hash of the sorted held-out record indices
+312  u32    val_frac_bits          v22  the held-out fraction, f32 bits
+316  u32    data_flags             v22  bit 0 masked loss, 1 corpus pinned, 2 split,
+                                        3 metadata section (v23)
+```
 
-Version history: v2 added the eval program, integrity hashes, and LR schedule; v3 moved `source_model_hash` to `ContentHash64`; v4 moved `plan_hash` to the chunked-parallel `PlanSelfHash`; v5 gave the instruction `flags` word meaning (fused GEMM epilogues); v6 added the transformer opcode family (RMSNorm, RoPE, causal attention and its backward primitives); v7 added token-native input — `input_kind` and `seq_len` carved from `reserved`, plus the `kEmbedFwd` gather over a rodata-only table; v8 gave the high half of the `kKLDistill{Fwd,Bwd}` temperature word meaning as the distillation loss scale (`T²`, so the soft-target gradient stays commensurate with a hard-label term) — zero there, as in every pre-v8 plan, reads as 1.0; v9 added gradient accumulation — `grad_accum_steps` (from a pad word) and the step program's offset and count (from `reserved`), plus the `kAccumulate` opcode (`dst += src`), version-gated: when `grad_accum_steps > 1` the train section is the grad program and the step section the optimizer program, and the two must appear together; v10 added bf16 frozen weights — `kGemmNNBF16` / `kGemmNTBF16`, whose B operand is bfloat16 rodata (2 bytes per element, rodata-pinned like int8, widened exactly in the kernel), version-gated; v11 gave the header's two pad words meaning as the CPU GEMM tile geometry, `gemm_tile_k` and `gemm_tile_n` — the compiler's kernel-policy decision (`tool/autotune.py`'s table, `--gemm-tiles`, or zero for the runtime default), proven on load (the K tile on the kernel's 4-wide unroll) and handed to the CPU backend; it changes throughput only, never bits. v12 is the bitwise-safe kernel batch (E3), carried entirely in instruction words that were `kNullRef` / zero in every earlier plan, so the header is unchanged: one opcode, `kRopeTable` (`[S, d/2, 2]` cos/sin of the RoPE angles, built on the device with the recurrence the rotation kernels run), an optional third operand on `kRopeFwd` / `kRopeBwd` naming its result, and an optional per-tensor clip threshold in `out[1]` of `kSgdStep` / `kAdamWStep` that folds the preceding `kClipNorm` into the step (the gradient is consumed clipped and never rewritten; a non-finite norm refuses that tensor's step). All three are rejected below v12, and a v12 program computes the same bits as the v11 program it replaces (`--no-rope-table`, `--no-fuse-clip` compile the old shapes for comparison). v13 added `kFusedMap` (E4): a chain of up to four elementwise stages — add, mul, scale, relu, gelu, silu — as one instruction, the stage bytes in `out[1]` (kind in the low nibble; operand slot or immediate index in bits 4–5; bit 7 = the running value is the right operand), two scale immediates in `out[2]`, operands `in[0]` = x, `in[1..2]` = the binary stages' tensors, `in[3]` = out; the validator proves the program (known kinds, zero-terminated, every named slot present and every unnamed one absent, finite immediates) and the runtime runs each stage as its own loop over a cache-resident block, so the result is bit-identical to the instruction sequence it replaces. v14 added the GEMM addend (E10): `kFlagGemmAddend` (flag bit 3) on `kGemmNN` / `kGemmNT` / `kGemmTN` makes the instruction `C = D + A@B`, with `D`'s ref (`[M, N]` f32, read, disjoint from `C`) in the otherwise-free `in[3]` — every LoRA site's forward `C + ts@B` and backward `dC@Wᵀ + dt@Aᵀ` without the activation-sized `kAddEW` and the transient it read. Each element is `d + s` over the complete dot product, so the fold is bit-identical to the GEMM + add pair; the bit excludes the bias / activation epilogue (one slot, one tenant), is refused on the int8 / bf16 GEMMs and every other opcode, and is corruption below v14. v15 added the tiled attention family (E11): `kAttnFwdTiled` (47), `kAttnDQTiled` (48), `kAttnDKTiled` (49), `kAttnDVTiled` (50). Instead of the `[B·H·S, S]` probability cache the cached family keeps from forward to backward, they keep a stats row of four floats per query row (`kAttnStatsWidth`: the score max, the inverse softmax denominator, the softmax-backward rowsum delta — written by the dQ pass, read by the dK pass, so a stream runs dQ first — and a pad), and every backward pass recomputes the probabilities it needs with the cached kernels' own expressions, so the two families compute identical bits. The forward keeps the cached forward's slots (stats where the cache was); the backward takes q, k, v, dO in `in[0..3]`, the stats row in `out[0]`, its result in `out[1]` and the geometry packed 16 bits a field in `out[2]` (`B<<48 | S<<32 | H<<16 | d`). All four are corruption below v15. v16 gave the instruction's pad word meaning (P7, #96): it is now `imm`, an opcode-defined 32-bit immediate, and `kLayerNormFwd` / `kRmsNormFwd` carry the model's normalization epsilon there as f32 bits (0 = 1e-5, which every earlier plan meant; the backwards read the cached statistics and need none). A nonzero `imm` on any other opcode, or below v16, is corruption, and a set epsilon must be finite and positive. v17 added a third address space for tensor refs (E12, #95): bit 62 marks a **source ref**, an absolute byte offset into the source model file the plan was compiled from (the offsets the emit table patches). Source refs are read-only f32, admitted in the eval program only, and resolved against a file the engine maps at run time (`BindSourceModel`: verified against `source_model_hash` and checked to cover every extent the eval program reads, before anything executes). A plan compiled with `--quantize-base` / `--bf16-base` from a model file lowers its eval program's student GEMMs as plain f32 GEMMs over source refs, so every evaluation — the gate's before and after, and every best-state evaluation — scores `W_f32 + Δ`, the function the commit ships, rather than the narrow copies training ran against; a plan compiled from memory keeps the in-plan proxy. v18 added relaxed arithmetic (F2 #130 / F4 #132): `kFlagRelaxed` (flag bit 5) on the six frozen-weight GEMMs — `kGemmNN` / `kGemmNT` and their int8 and bf16 forms — in the train and step programs only, is the compiler's permission for the backend to run that product on a *certified relaxed kernel*: on Metal the tensor-op family (the f32 activations rounded to bf16 once at the GEMM input, multiplied against the exact stored weight into f32 accumulators), on the CPU Accelerate for f32 weights; the exact portable kernel is always a valid execution. It is set only under `--precision certified-bf16`, never by the old path, is corruption below v18 and in the eval program (which scores what ships in exact arithmetic), and `tool/pack_update.py` refuses to package a plan carrying it without a numerics certificate — the certificate binds to the plan's hash, so it lives beside the plan, not in it. v19 added the GEMM alpha (F7 #138): `kGemmNN` / `kGemmNT` / `kGemmTN` carry a scalar alpha's f32 bits in `imm` (0 = 1.0, what every earlier plan meant), making the instruction `C = alpha·A@B [+ D]`. It replaces the two rank-r `kScale` instructions a LoRA site spent per step — the forward's `(α/r)·t` and the backward's `(α/r)·(dC@Bᵀ)` — a dispatch per site per pass for a scalar the GEMM already multiplies by. The CPU's NN and TN cores fold alpha into A's elements as they enter the product and its NT core multiplies the finished dot product — at each site the multiply the `kScale` it replaces performed — so a v19 program computes the v18 program's bits on the CPU for every alpha; Metal multiplies the finished product in every form, identical for a power-of-two alpha (the default 16/8) and equal to rounding otherwise. A set alpha must be finite and nonzero; it is corruption below v19, on the int8 / bf16 forms, on every other opcode, and beside `kFlagRelaxed`. v20 extended relaxed arithmetic to the tiled attention family (F3 #131): `kFlagRelaxed` is also admitted on `kAttnFwdTiled` .. `kAttnDVTiled` (47–50), in the train and step programs only, set by the compiler under certified precision. On Metal, at head widths up to 64, it lets the backend run the blocked kernels' passes with every block's products — `QKᵀ`, `dO·Vᵀ`, their transposes, and the `P·V`, `dS·K`, `dSᵀ·Q`, `Pᵀ·dO` accumulations — on `simdgroup_matrix` tiles: the same stats row and causal mask, the f32 sums in another order, and the forward's `1/l` applied once to each accumulated output row rather than to every probability. The CPU always runs the exact family. It is corruption below v20, on the cached attention opcodes, and in the eval program; the certificate that must accompany it prices the `attn.*.tiled` sites. v21 added the adapter-only plan (F6 #134): source refs are admitted in every program, not the eval program alone — `--adapter-only` binds every frozen weight, the embedding table included, to its f32 payload in the model file the plan is bound to by hash, and the plan carries no rodata: the instructions, the adapters' initial image and the emit table, at adapter scale (SmolLM-135M r8: 35 MB against the 299 MB int8 package). Reads only, as before — a source ref as a destination, or in a header I/O slot, is corruption — and `BindSourceModel` checks the file covers every program's extent, not the eval program's alone. An f32 base and exact arithmetic (the narrow bases are copies the plan would carry; the relaxed kernels read rodata weights); below v21 a source ref outside the eval program is corruption. v22 (S2 #148 / S3 #149) grew the header from 280 to 320 bytes — into the padding every plan since G1b-2 carried before its first 64-aligned section, so no section offset moved and the readable floor stays at v4 — with the data contract: `tokenizer_hash` (the SMF tokenizer section's ContentHash64 the corpus must match; 0 = unbound), `corpus_hash` (the canonical corpus compiled over, provenance unless the pinned flag enforces it), the compiled held-out split as a function the device recomputes — `split_seed`, `val_frac_bits` (the fraction's f32 bits) and `val_split_hash` (over the sorted held-out record indices) under the split flag — and `data_flags` (bit 0 masked loss: the labels carry -1 at ignored positions; bit 1 corpus pinned; bit 2 split present). Every word is zero below v22 and the load contract proves it; a set flag with an unknown bit, a split without a fraction in (0, 1), split fields without the flag or a pin without a hash are refused. v22 also added the masked cross-entropy pair, `kSoftmaxXEntMaskedFwd` (51) / `kSoftmaxXEntMaskedBwd` (52): the operands of 11 / 12 with a label of -1 marking a position the loss ignores — the mean runs over the target rows alone (0 for a batch with none), the probabilities are written for every row, an ignored row's gradient is zero — present exactly when the header carries the masked-loss flag (a masked opcode without the flag, a plain one under it, or the flag without a masked opcode is refused on load), corruption below v22. The header is now 320 bytes, the last size that moves no section: the next growth is a layout change. v23 (S4 #150 / S5 #151 / S6 #152) therefore adds a **metadata section** instead of header words: under `data_flags` bit 3 the plan carries, at the first 64-aligned byte after the emit table (inside the page padding every plan already ends with, so no offset moves), a 64-byte `PlanMetadata` — magic `"SEEM"`, format, the section's byte count, `recipe_hash` (the resolved recipe's `ContentHash64`: the request with every decision the compile took written in — attention family, rematerialization, the mask, which weights the eval program reads — and the budgets those decisions consumed dropped, so two requests that resolve to one plan share it), `export_report_hash` with `export_flags` (bit 0 a report was verified, bit 1 the tokenizer-parity harness ran, bit 2 the logits-parity check ran), `tokenizer_parity_ids` and `logits_parity_max_delta` — followed by `ledger_count` 96-byte `LedgerEntry` records, the **reduction-order ledger**: one line per pass in the order they ran (`pass[32]`, `arithmetic` 0 = bit-identical to its input / 1 = reduction order may change under the numerics certificate / 2 = state stored narrower, v27, below, the count of instructions carrying the change, `why[56]`). With the header's `source_model_hash`, `tokenizer_hash`, `corpus_hash`, `val_split_hash`, `split_seed` and the masked-loss flag, that is the identity manifest: every input of the fine-tune, hashed. The loader proves the section before reading it (`PlanMetadataViolation`, `source/plan/metadata.h`): in bounds, sized by its ledger, reserved words zero, flags known, export fields only under their flags, every ledger text NUL-padded printable ASCII, and the ledger's reordered-instruction count equal to the number of `kFlagRelaxed` instructions in the train and step programs — an exact plan's ledger names none, a relaxed plan's names every one. The flag is corruption below v23; a plan without it reads as every earlier plan did. The seal covers the section like every other byte. v24 (#190) added the **global-norm clip**: `kSqNormAccum` (53, `acc += ‖g‖²`, operands g and a one-float arena slot) and `kClipGlobal` (54, `g *= min(1, max/√acc)` in place, the threshold's f32 bits in `in[2]`, finite and positive). Under `--clip-mode global` the optimizer program accumulates every trainable gradient's squared norm into the one slot, then scales every gradient by the one factor it implies — so the update keeps its direction, where the per-tensor clip rescales each tensor on its own — then steps unclipped and zeroes the slot after the steps, as the gradient accumulators are zeroed. A non-finite norm refuses the step, as `kClipNorm`'s does. The CPU sums the squared norm with the clip's f64 chunk partials; Metal with the same chunk geometry in f32, so the backends agree to rounding, as their per-tensor clips do. Both opcodes are corruption below v24; a plan that does not clip globally is the v23 plan with its version word raised. v25 (#191) added the **attention segment mask**: a packed window holds several documents joined by one id, and under `--segment-mask` no position attends to another document. Segments are contiguous, so the mask is one start per position — one past the last occurrence of that id strictly before it, 0 when none — which `kSegmentStarts` (55: the i32 tokens in `in[0]`, the i32 starts out in `in[1]`, `out[0]` = `B<<32|S`, the id in `out[1]`: the document separator of the model's tokenizer section — its EOS, or `<|endoftext|>` when the EOS is the ChatML turn end `<|im_end|>`, the id the pack stage joins documents with, #218; any id is valid there, and the format did not change) computes once per program, before the first attention forward; `kAttnFwdSeg` (56) is `kAttnFwd` with the geometry packed into one word (`out[1]`, as the tiled backward packs it) to free `out[2]` for the starts, keys before a row's start written into the probability cache as exact zeros like the causal ones — so the cached backward, which reads that cache, needs no operand of its own. The eval program masks alike. Both opcodes are corruption below v25. v26 (#191, step 2) put the mask on the **tiled** family. Its backward opcodes have no free operand slot and each needs every query row's start, so the starts travel in the stats row instead: `kAttnFwdTiledSeg` (57) is `kAttnFwdTiled` in `kAttnFwdSeg`'s layout (the geometry packed into `out[1]`, the starts read through `out[2]`, the stats row in `out[0]`), scores no key before a row's start, and leaves the row's start — clamped into `[0, i]` — in the stats row's fourth float, a pad until v26; opcodes 48–50 keep their encoding and read it back, dQ walking the keys from the start, dK and dV skipping the query rows whose document begins after their key. `kAttnFwdTiled` writes 0 there, so a plan without the mask computes the bits it always did, and over finite operands the masked tiled family computes the masked cached family's bits (a skipped term is the exact zero the cached kernels add). The starts operand is held like `kAttnFwdSeg`'s: in bounds, the result of a `kSegmentStarts` of the same program with nothing written over it since, and clamped by the kernels besides — the float in the stats row is clamped in the float domain before it is converted, NaN to 0. Under `--precision certified-bf16` the masked forward may carry `kFlagRelaxed` as the plain one does, and is its own certificate site (`attn.fwd.tiled.seg`). Opcode 57 is corruption below v26. v27 (S5 #192) added **8-bit AdamW moments**, opt-in (`--moments int8`; recipe field `moments`, default `f32`): `kAdamW8Step` (58) is `kAdamWStep` over moments stored block-wise in 8 bits — `in[0]` p and `in[1]` g (f32 `[count]`, as on 18), `in[2]` the m codes (int8 `[count]`), `in[3]` the v codes (uint8 `[count]`), `out[0]` the count, `out[1]` the fused clip word (as on 18; zero under the global clip), `out[2]` the scales (f32 `[2 · blocks]`: every block's m absmax, then every block's v max), a block being `kMomentBlock` = 256 consecutive values (the last one short). Per block the step dequantizes, runs `kAdamWStep`'s f32 expression on the dequantized moments — the parameter moves by this step's unquantized m and v — and requantizes **without bias**. The codes (`source/plan/instruction.h`, `MomentCodeM` / `MomentCodeV`, `MomentValueM` / `MomentValueV`) are both logarithmic, eight levels an octave below the block's scale S (m's absmax, v's max): level n is the magnitude `S · (L[n mod 8] · 2^−⌊n/8⌋)`, level 0 the scale itself. m is sign and magnitude in an int8 — code 0 is exactly 0, code ±q (q in 1…127) is level `n = 127 − q`, 15.75 octaves under the absmax, and −128 is never written; v is a uint8 — code 0 is exactly 0, code q ≥ 1 is level `n = 255 − q`, 31.75 octaves under the max. The rounding rule: let lo ≤ x ≤ hi be the two decodable values that bracket a new moment's magnitude x — the dequantizer's own floats for two neighbouring levels (found from x's nearest level in the log domain and the neighbour on x's side of it), or 0 and the lowest level for an m below its lowest level. The code is hi's when `MomentDither < uint32(((x − lo) / (hi − lo)) · 2^24)` — f32 subtractions, one f32 division, an exact scaling and a truncating conversion — and lo's otherwise: hi with probability `(x − lo) / (hi − lo)` to within 2^−24, in the decoded domain, so the dequantized value's expectation is x. An x that equals a level's value keeps that level whatever the dither; an x at or above the scale is level 0; and, the one deliberate bias, a nonzero v below v's lowest level takes the lowest level and is never coded 0 (an element whose v vanished while its m did not would step by `m / eps`). The dither is a stateless 32-bit integer hash, no generator state: with `Mix(x)` the bijection `x ^= x >> 16; x *= 0x7FEB352D; x ^= x >> 15; x *= 0x846CA68B; x ^= x >> 16` (mod 2^32), s the optimizer step and o the instruction's `in[2]` (the m codes' operand) each folded to 32 bits as low word xor high word, c the stream constant (`0x9E3779B9` for m, `0x85EBCA6B` for v) and i the element's index in its tensor mod 2^32, `key = Mix(Mix(o ^ c) + s)` and `MomentDither = Mix(key + i) >> 8`, 24 bits. The step is the one the bias correction reads — the engine's 1-based optimizer step, restored from the checkpoint — so a resumed run, any worker count and any chunking of the work draw the same bits. Why not round to nearest (the rule this version was first written with): a moment moves by less than a level a step — β2 moves v by 0.1 %, a level is 9 % — so a code rounded to its nearest level returns to where it was; v could not decay at all, and an m beside a much larger block-mate froze at the code a burst left it (`docs/benchmarks.md`, "8-bit moments, measured"). Why m is not linear: with 127 equal steps an element a thousandth of its block's absmax lives between code 0 and code 1, where an unbiased dither is noise several times its update. The two eight-entry tables (`L[r] = 2^(−r/8)` and the nearest-level thresholds `2^(1 − (r + ½)/8)`) are f32 bit patterns, and a code is computed from the ratio's exponent field and mantissa by compares, single IEEE multiplies, subtractions and one division on named floats and 32-bit integer arithmetic — no transcendental function — so the CPU, Metal and the oracle give the same f32 moment at the same step and element the same code, bit for bit (two backends' moments themselves may differ in the last bit, where one contracts the blend's multiply-add: their codes then sit a level apart where that bit crosses a level's value or the dither's threshold); a block whose absmax (m) or max (v) is below `2^−80` is stored as zeros with a zero scale (no 0 / 0, and every dequantized value a normal float). A new moment that is not finite, or a stored scale that is not a finite non-negative float, refuses the step before anything is written, in its own words (`optimizer moments are not finite …`; Metal raises the refusal flag to 2). The validator bounds every operand (the codes one byte a value, the scales `2 · blocks` floats, each in the arena, element-aligned and disjoint from every other operand); the load contract holds the step to the train and step programs (as it holds the f32 steps, 17 and 18: an eval or merge program that steps would move the adapters while they are scored or merged) and its codes and scales to the persistent prefix; the metadata rule requires a plan carrying 58 to carry the metadata section, whose ledger records the pass as `arithmetic` 2, **quantized** — state stored in fewer bits, by a rule every backend and the oracle share and that is deterministic given the step and the element, so no numerics certificate measures it — with `instructions` equal to the number of 58s, both ways (a `quantized` line is unknown below v27, and the reordered count stays tied to `kFlagRelaxed` alone). The moments take 2 B a value plus 8 B a block against 8 B in f32 (3.94× fewer), in the persistent segment the checkpoint copies: SEKP is unchanged. A plan that does not carry opcode 58 is written at v26, byte for byte the plan a v26 compiler wrote — from v27 on the compiler stamps the oldest version whose vocabulary a plan uses — so every v26 runtime keeps running it. Opcode 58 is corruption below v27. Layout note, no version: since G1b-2 the rodata section starts on a 16 KiB boundary and the blob is padded to a 16 KiB multiple (`kSeeuRodataAlignment`), so a page-aligned embedded plan lets the Metal backend wrap the frozen weights zero-copy — the header's explicit offsets already describe it, and older runtimes read such plans unchanged. The same padding is what makes the file itself mappable as the plan: in the disk-resident package mode (#158, for plans the macOS arm64 linker and loader cannot carry embedded, from ~1.8 GB) the generated driver maps `update_plan.seeu` private and copy-on-write, page-aligned by construction, and the Metal backend wraps the frozen weights zero-copy exactly as it does the `.incbin` embedding; the validation — magic, version gate, the seal, both contracts, the source-model hash — is the same whichever way the bytes arrive. Each new opcode is version-gated: a plan carrying one below its introducing version is corruption, not forward compatibility. The gather's *index* bound is the feeder contract's runtime job — every token id is proven inside both the narrowest embedding table and the narrowest softmax width before anything executes, exactly how class labels are bounded.
+Notice the "zeroed field" trick in `plan_hash`: a file cannot contain its own hash (writing the digest would change it), so the digest is computed with that field at zero, then patched in; the loader replays the convention. The load contract then proves the header ([runtime.md](runtime.md)). Rules a decoder should know:
 
-Why do hyperparameters live in the *header* while clip lives in the *stream*? Because a learning rate is a number the runtime consults, but clipping changes which instructions exist — structure belongs to the program, parameters to the header, and each fact has exactly one home ([compiler.md](compiler.md)).
+- Every section lies in the file. The compiler writes an initial image of `persistent_size` bytes; the loader requires only that it lie in the plan and fit the arena (the rest starts zeroed).
+- A step program exists exactly when `grad_accum_steps > 1`, which is at most `kMaxGradAccumSteps` (`plan grad_accum_steps N exceeds the bound of 65536`): a step runs the train program that many times, and a stop is polled only between steps. The recipe's `grad_accum` holds the same maximum.
+- The tile words are the compiler's choice, from the offline tuner's host-keyed table (`tool/autotune.py`) or `--gemm-tiles`; they change throughput, never bits.
+- An unknown data flag, a split fraction not finite in (0, 1), split fields without the split flag, or a pin without a hash are refused. A pinned plan runs only on its corpus, a split plan only on the corpus less its held-out records, and a masked plan and a masked corpus only together.
 
-**Tensor references** are 64-bit words: bit 63 selects the address space (0 = mutable arena, 1 = read-only rodata), bit 62 the source model file (read-only; an adapter-only plan's frozen weights, v21), and the bits below are a byte offset. Flat address spaces and an offset — the entire memory model, and the reason the validator can prove write-safety with a single bit test.
+Why do hyperparameters live in the *header* while clipping lives in the *stream*? A learning rate is a number the runtime consults; clipping changes which instructions exist ([compiler.md](compiler.md)).
 
-**Instructions** are exactly 64 bytes — one cache line — laid out as:
+### Tensor references
+
+An operand is a 64-bit word: bit 63 selects the read-only **rodata**, bit 62 alone the read-only **source model** file, neither the mutable **arena**; the bits below are a byte offset, and all ones is the null reference (`kNullRef`). Flat address spaces and an offset — the entire memory model, and why the validator proves write-safety with a bit test. A source ref is an absolute SMF data offset, as the emit table's are: a read only, never a destination or a header I/O slot, admitted in the eval program from v17 (a narrow-base plan scores the f32 weights it ships) and in every program from v21 (`--adapter-only`: the frozen weights stay in the model file). The engine binds the file at run time (`BindSourceModel`), checked against `source_model_hash` and every extent the programs read.
+
+### Instructions
+
+Every instruction is exactly 64 bytes — one cache line:
 
 ```
 u16 opcode | u16 flags | u32 imm | u64 in[4] | u64 out[3]
 ```
 
-with 59 opcodes (`kNop` through `kAdamW8Step`, contiguous from 0; `seeml-abi` prints them all). The `in[]` slots hold tensor refs; scalars (a GEMM's α, a fill value, clip's max-norm) are f32 *bit-cast* into a spare slot, and `imm` (v16) carries a normalization forward's epsilon; the `out[]` words carry dimensions (a GEMM's M, N, K; LayerNorm packs `(rows << 32) | cols`). Inspect any plan's streams with `seeml-seeu-dump --instrs` ([usage.md](usage.md)).
+`in[]` holds tensor refs, `out[]` dimensions (a GEMM's M, N, K) and further refs. `seeml-seeu-dump --instrs` prints a plan's streams with the 59 opcodes' names ([usage.md](usage.md)):
 
-Frozen weights selected by `--quantize-base` are stored in rodata as symmetric int8. Since v17 the scale is per output column: the `M` f32 scales of a weight `W [K, M]` follow its int8 levels, and the q8 GEMMs carry `kFlagQ8ColScale` (flag bit 4) with a rodata ref to them in `in[3]` — the forward applies them as its output columns' scales, the dX GEMM as its reduction index's. Earlier plans carry one per-tensor scale's f32 bits in `in[3]` (scale = max|w|/127) and run unchanged.
+```
+ 0 nop                      1 gemm.nn                  2 gemm.nt
+ 3 gemm.tn                  4 gemm.acc_nn              5 add.ew
+ 6 add.bias                 7 relu.fwd                 8 relu.bwd
+ 9 scale                   10 reduce.rows             11 softmax_xent.fwd
+12 softmax_xent.bwd        13 mse.fwd                 14 mse.bwd
+15 kl_distill.fwd          16 kl_distill.bwd          17 sgd.step
+18 adamw.step              19 fill                    20 copy
+21 mul.ew                  22 gelu.fwd                23 gelu.bwd
+24 silu.fwd                25 silu.bwd                26 layer_norm.fwd
+27 layer_norm.bwd          28 clip.norm               29 gemm.nn.q8
+30 gemm.nt.q8              31 rms_norm.fwd            32 rms_norm.bwd
+33 rope.fwd                34 rope.bwd                35 attn.fwd
+36 attn.dp                 37 attn.dv                 38 softmax_rows.bwd
+39 attn.dq                 40 attn.dk                 41 embed.fwd
+42 accumulate              43 gemm.nn.bf16            44 gemm.nt.bf16
+45 rope.table              46 fused.map               47 attn.fwd.tiled
+48 attn.dq.tiled           49 attn.dk.tiled           50 attn.dv.tiled
+51 softmax_xent_masked.fwd 52 softmax_xent_masked.bwd 53 sqnorm.accum
+54 clip.global             55 segment.starts          56 attn.fwd.seg
+57 attn.fwd.tiled.seg      58 adamw8.step
+```
 
-**The emit table** (`EmitEntry[]`, 24 bytes each: `smf_data_offset`, `byte_size`, `arena_offset`) is the bridge back to the model file: it maps each adapter's **delta** (`Δ = (α/r)·A@B`, materialized by the merge program at `arena_offset`) to the f32 byte range of its weight inside the source `.smf`. Commit applies `W′ = W + Δ` onto the file's pristine weights — which is why a quantized plan never bakes quantization error into the committed model: the int8 copy trains, but the original floats get patched.
+`source/plan/instruction.h` lists each opcode's operands. The encodings a decoder cannot guess:
+
+- **Packed words** hold two 32-bit fields high-first — `B<<32|S` (sequences × positions), `H<<32|d` (heads × head width), `N<<32|D` — or, in the tiled backward and the masked forwards, four 16-bit fields, `B<<48|S<<32|H<<16|d`.
+- **Float immediates** ride as f32 bits in an operand's low word, high word zero: `kGemmAccNN`'s alpha (`in[3]`), `kScale`'s (`in[2]`) and `kFill`'s value (`in[1]`) must be finite; the clip threshold of `kClipNorm` (`in[1]`), `kClipGlobal` (`in[2]`) and the optimizer steps (`out[1]`, v12; 0 = none) and a per-tensor int8 scale (`in[3]` of 29, 30) finite and positive. The KL temperature word holds T (low half, in [1e-3, 1e3]) and, from v8, the loss scale T² (high half; 0 means 1.0).
+- **`imm`** is zero except on `kLayerNormFwd` / `kRmsNormFwd` from v16, the epsilon (0 = 1e-5; else finite, positive), and on `kGemmNN` / `kGemmNT` / `kGemmTN` from v19, an alpha: `C = alpha·A@B [+ D]` (0 = 1.0; else finite, nonzero, never beside `kFlagRelaxed`). On the CPU a v19 program computes the bits of the v18 program it replaced for every alpha; on Metal, for a power-of-two alpha, and otherwise equal to rounding.
+- **`kFusedMap`** (46) runs up to four elementwise stages as one instruction, bit-identical to the sequence it replaces: `in[0]` x, `in[1..2]` the binary stages' tensors, `in[3]` out; `out[0]` count; `out[1]` a stage byte each, first lowest, zero-terminated — kind in the low nibble (0 end, 1 add, 2 mul, 3 scale, 4 relu, 5 gelu, 6 silu), bits 4–5 the operand slot or immediate index, bit 7 set when the running value is the right operand; `out[2]` two f32 immediates, `imm0 | imm1<<32`. The validator proves the program: known kinds, zero-terminated, every named slot present and every unnamed one absent, finite immediates.
+- **Tiled attention** (47–50) keeps, instead of the cached family's `[B·H·S, S]` probability cache, a **stats row** of four floats per query row (`kAttnStatsWidth`): score max, inverse softmax denominator, the softmax-backward rowsum delta (written by dQ, read by dK, so dQ runs first), and from v26 the row's document start (0 unmasked; read clamped into `[0, i]`, NaN as 0). The forward takes q, k, v, o in `in[0..3]`, the stats row in `out[0]`, `B<<32|S` and `H<<32|d` in `out[1..2]`; a backward takes q, k, v, dO in `in[0..3]` and the stats row, its result and the 16-bit geometry in `out[0..2]`. Both families compute the same bits.
+- **The segment mask** (`--segment-mask`) keeps a position from attending across the documents of a packed window. `kSegmentStarts` (55) reads i32 tokens (`in[0]`) and writes an i32 start per position (`in[1]`): one past the last occurrence before it of the separator id in `out[1]`, else 0; `out[0]` = `B<<32|S`. `kAttnFwdSeg` (56) is `kAttnFwd` with the geometry packed into `out[1]` and the starts in `out[2]`; keys before a row's start enter the probability cache as exact zeros, so the cached backward needs nothing more. `kAttnFwdTiledSeg` (57) is the tiled forward in that layout, leaving each row's start in its stats row. A starts operand must be a `kSegmentStarts` result of the same program, unwritten since.
+- **The global clip** (`--clip-mode global`). `kSqNormAccum` (53) adds the squared norm of `in[0]` into a one-float slot (`in[1]`); `kClipGlobal` (54) scales `in[0]` by `min(1, max/√acc)`, threshold in `in[2]`. Every accumulation precedes the first scaling, so every gradient sees one factor, and the slot is zeroed after the steps. A non-finite norm refuses the step.
+- **`kAdamW8Step`** (58): p, g (f32), the m codes (int8) and v codes (uint8) in `in[0..3]`, each `[count]`; `out[0]` count, `out[1]` the fused clip, `out[2]` the scales.
+
+The `flags` word (v5) is zero on every opcode not listed, and an unknown bit is refused:
+
+```
+bit  meaning                                               opcodes          from
+0    bias epilogue, C = A@B + bias; bias ref in in[3]      1, 43            v5
+1-2  activation epilogue: 0 none, 1 ReLU, 2 GELU, 3 SiLU   1, 29, 43        v5
+3    kFlagGemmAddend, C = D + A@B; D's [M, N] ref in       1-3              v14
+     in[3]; excludes the epilogue
+4    kFlagQ8ColScale: in[3] is a rodata ref to one f32     29, 30           v17
+     scale per output column
+5    kFlagRelaxed; train and step programs only            1, 2, 29, 30,    v18
+                                                           43, 44
+                                                           47-50            v20
+                                                           57               v26
+```
+
+Epilogues and the addend change memory traffic, never bits. A `--quantize-base` weight is symmetric int8 rodata, its `M` f32 column scales (v17) following the levels of `W [K, M]` — earlier, one per-tensor scale, max|w|/127. A `--bf16-base` weight is bfloat16 rodata, widened exactly in the kernel.
+
+### 8-bit AdamW moments (v27)
+
+`--moments int8` stores AdamW's moments in 8 bits each. A **block** is 256 consecutive values of one tensor (`kMomentBlock`; the last one short); the scales operand is f32 `[2 · blocks]`, every block's m absmax, then every block's v max. Per block the step dequantizes, runs `kAdamWStep`'s f32 expression (the parameter moves by this step's unquantized m and v) and requantizes: 2 B a value plus 8 B a block, against 8 B a value in f32 (3.94× fewer). SEKP is unchanged.
+
+**The codes** (`MomentCodeM` / `MomentCodeV`, `MomentValueM` / `MomentValueV` in `source/plan/instruction.h`) are logarithmic, eight levels an octave below the block's scale S: level n is `S · L[n mod 8] · 2^−⌊n/8⌋`, with `L[r] = 2^(−r/8)` as f32 bit patterns. **m** is sign and magnitude in an int8: 0 is exactly 0, ±q (q in 1…127) is level `127 − q`, 15.75 octaves deep; −128 is never written. **v** is a uint8: 0 is exactly 0, q ≥ 1 is level `255 − q`, 31.75 octaves deep. A block whose scale is below `2^−80` is stored as zeros, scale 0, so no 0 / 0 occurs and every dequantized value is a normal float.
+
+**The rounding is unbiased.** Let lo ≤ x ≤ hi bracket a new moment's magnitude x: x's nearest level (from the ratio's exponent field and a threshold table, `2^(1 − (r + ½)/8)`) and its neighbour on x's side, or 0 and the lowest level for an m below it. The code is hi's when `MomentDither < uint32(((x − lo) / (hi − lo)) · 2^24)`, else lo's, so the dequantized value's expectation is x. An x equal to a level keeps it; an x at or above S is level 0; and, the one deliberate bias, a nonzero v below the lowest level takes that level, never 0 (or the element would step by `m / eps`). Why not round to nearest? A moment moves less than a level a step — β₂ moves v by 0.1 %, a level is 9 % — so a rounded code returns to where it was and v never decays. And a linear m would leave an element a thousandth of its block's absmax between codes 0 and 1, all dither noise.
+
+**The dither** is a stateless hash. With `Mix(x)` the bijection `x ^= x >> 16; x *= 0x7FEB352D; x ^= x >> 15; x *= 0x846CA68B; x ^= x >> 16` (mod 2³²); s the optimizer step and o the `in[2]` word, each folded to 32 bits as low xor high; c `0x9E3779B9` for m, `0x85EBCA6B` for v; i the element's index mod 2³²:
+
+```
+key          = Mix(Mix(o ^ c) + s)
+MomentDither = Mix(key + i) >> 8          (24 bits)
+```
+
+The step s is the engine's 1-based optimizer step, the one bias correction reads, restored from the checkpoint, so a resumed run, any worker count and any chunking draw the same bits. With compares, single IEEE operations and 32-bit integers — no transcendental function — the CPU, Metal and the Python oracle (`tool/frontier_exec.py`) give the same f32 moment the same code (two backends' moments can differ in the last bit, where one contracts the blend's multiply-add, and their codes then by a level).
+
+A non-finite new moment, or a stored scale that is not finite and non-negative, refuses the step before anything is written (`optimizer moments are not finite …`). The codes and scales lie in the arena's persistent prefix, disjoint from every other operand; the step runs only in the train and step programs; and a plan carrying opcode 58 must carry the metadata section with a `quantized` ledger line counting its 58s.
+
+### The metadata section (v23)
+
+The header's 320 bytes are the last size that moves no section, so v23's additions trail the emit table, at its first 64-aligned byte, inside the padding every plan already ends with — present exactly when `data_flags` bit 3 is set, and covered by the seal.
+
+```
+PlanMetadata (64 bytes)
+  u32 magic "SEEM"; u32 format (1)
+  u64 bytes                      64 + 96 × ledger_count
+  u64 recipe_hash                ContentHash64 of the resolved recipe
+  u64 export_report_hash         the exporter's report
+  u32 export_flags               bit 0 a report was verified, bit 1 the tokenizer-
+                                 parity harness ran, bit 2 the logits-parity check ran
+  f32 logits_parity_max_delta    finite, ≥ 0; 0 without bit 2
+  u64 tokenizer_parity_ids       0 without bit 1
+  u32 ledger_count               at most 64
+  u32 reserved; u64 reserved     must be 0
+LedgerEntry[ledger_count] (96 bytes each)
+  char pass[32]; u32 arithmetic (0 exact, 1 reordered, 2 quantized — v27)
+  u32 instructions (those carrying the change; 0 if exact); char why[56]
+```
+
+The resolved recipe is the request with every decision the compile took written in (attention family, rematerialization, the mask, which weights the eval program reads) and the budgets they consumed dropped, so two requests that resolve to one plan share its hash. With the header's `source_model_hash`, `tokenizer_hash`, `corpus_hash`, `val_split_hash`, `split_seed` and masked-loss flag, these words are the **identity manifest**: every input of the fine-tune, hashed. The **reduction-order ledger** has one line per compiler pass, in order: `exact` (output bit-identical to input), `reordered` (reduction order may change, under the numerics certificate) or `quantized` (state stored in fewer bits by a rule every backend shares, so no certificate measures it). The loader proves the section before a step runs (`PlanMetadataViolation`, `source/plan/metadata.h`):
+
+- in bounds and sized by its ledger; reserved words zero; flags known; export fields only under their flags;
+- every text field NUL-padded printable ASCII;
+- the `reordered` count equal to the `kFlagRelaxed` instructions of the train and step programs, and the `quantized` count to the opcode-58 instructions.
+
+### The emit table
+
+`EmitEntry[]`, 24 bytes each — `u64 smf_data_offset`, `u64 byte_size`, `u64 arena_offset` — is the bridge back to the model file: each adapter's **delta** (`Δ = (α/r)·A@B`, materialized by the merge program at `arena_offset`) maps to the f32 byte range of its weight in the source `.smf`. Commit applies `W′ = W + Δ` to the file's pristine weights — so a quantized plan never bakes quantization error into the committed model: the int8 copy trains, the original floats get patched.
+
+### Layout, and the versions
+
+Rodata starts on a 16 KiB boundary and the plan is padded to a 16 KiB multiple (`kSeeuRodataAlignment`), so a page-aligned plan — embedded in the binary, or `update_plan.seeu` mapped copy-on-write when too large to embed — lets the Metal backend wrap the frozen weights without a copy. The offsets describe this, so it needs no version; the loader requires only 16-byte alignment.
+
+Each addition below is corruption in a plan older than its version, and a runtime older than a plan refuses it:
+
+```
+v4   the readable floor: opcodes 0-30, the eval program, source_model_hash
+     as ContentHash64 (v3), the PlanSelfHash seal (v4); v1-v3 are refused
+v5   the flags word: fused GEMM epilogues
+v6   31-40: RMSNorm, RoPE, cached causal attention and its backward
+v7   input_kind, seq_len; 41, the embedding gather over a rodata table
+v8   the KL loss scale (zero reads as 1.0)
+v9   grad_accum_steps, the step program; 42 (dst += src)
+v10  43-44: GEMMs over bf16 rodata
+v11  the GEMM tile words
+v12  45, the RoPE angle table [S, d/2, 2], built on the device; RoPE's
+     table operand in[2]; the optimizer steps' fused clip. Same bits as
+     v11 (--no-rope-table, --no-fuse-clip compile the old shapes)
+v13  46, the fused elementwise chain
+v14  flag bit 3, the GEMM addend
+v15  47-50, tiled attention
+v16  imm: the normalization epsilon
+v17  source refs in the eval program; flag bit 4
+v18  flag bit 5 on the six frozen-weight GEMMs
+v19  imm: the GEMM alpha
+v20  flag bit 5 on 47-50
+v21  source refs in every program (an adapter-only plan has no rodata)
+v22  the header grows from 280 to 320 bytes, into padding every plan had
+     before its first section: the data contract; 51-52, the masked
+     cross-entropy (11-12's operands; label -1 = ignored: the mean runs
+     over target rows, 0 with none, probabilities written for every row,
+     an ignored row's gradient zero), present exactly when the masked-loss
+     flag is
+v23  the metadata section
+v24  53-54, the global-norm clip
+v25  55-56, the attention segment mask
+v26  57; the stats row's fourth float becomes the row's start
+     (kAttnFwdTiled writes 0, so unmasked plans keep their bits)
+v27  58 and the quantized ledger line; a plan without 58 is still v26
+```
 
 ## Checkpoint (`SEKP`, v6)
 
 Training state you can power-cycle through:
 
 ```
-u32 magic "SEKP"; u32 version = 6      (v3-v5 files are refused, by version)
+u32 magic "SEKP"; u32 version = 6      (any other is refused, naming both)
 u64 plan_hash        must match the plan's PlanHeader::plan_hash
 u64 step             1-indexed AdamW timestep at save
 u64 persistent_size  payload length
@@ -219,28 +405,25 @@ payload              the arena's persistent segment (adapters + moments)
 best payload         flag 4: the best evaluated segment, same length
 ```
 
-The payload is a raw byte-copy of the arena's persistent segment — possible only because the compiler put everything resumable (LoRA parameters *and* AdamW moments) contiguously at arena offset 0. Three fields guard the restore, each against a different failure: `plan_hash` against the wrong plan (offsets into someone else's arena layout would be garbage), `persistent_size` against a layout drift, `payload_hash` against bit rot. A foreign or bit-flipped checkpoint is rejected before any byte reaches the arena. Saving `step` matters more than it looks: AdamW's bias correction depends on t, so resuming at the wrong step would silently distort the next updates. The **horizon** (v4) is the same kind of fact for the schedule: the step count the interrupted run was annealing over. A resume with no step count trains exactly the remainder to it, so the resumed run's learning rates — and its bits — are the uninterrupted run's. The **v5 tail** makes a resume honest in two more ways. The run binding — which shuffle stream, and how many samples on each side of the train/validation split — lets a resume *refuse* a different `--seed` or `--val-frac`: those would silently move the boundary and train on the first run's validation rows. The stored `val_initial_*` is the source model's score, so the gate keeps comparing the whole update against it instead of scoring the resumed adapter as its own "before". And the **best payload** is the state the update will commit — the best evaluated one, not the last — which must survive an interruption exactly as the last one does; it is written exactly when it differs from the main payload (a checkpoint taken at a new best holds it once, and `best_step` then equals `step`).
+The payload is a raw copy of the arena's persistent segment — possible only because the compiler put everything resumable (LoRA parameters *and* optimizer moments) contiguously at offset 0. Saving `step` matters more than it looks: AdamW's bias correction depends on t, so resuming at the wrong step would silently distort the next updates. The **horizon** does the same for the schedule: a resume with no step count trains exactly the remainder, at the uninterrupted run's learning rates. The **best payload** is the state the update will commit, so it must survive an interruption too; it is written exactly when it differs from the main payload.
 
-**v6: the checkpoint is an input** (CR4 #221). A checkpoint has no key, so nothing in it can be *authenticated* against someone who can rewrite the file; what v6 does is trust nothing in it that can be checked or recomputed, and bind it to everything the run depends on. Each binding is there for one failure:
+A checkpoint has no key, so nothing in it can be *authenticated*. Instead it trusts nothing that can be checked or recomputed, and binds itself to everything the run depends on:
 
-- **`header_hash`** covers every header byte, and through `payload_hash` and `best_payload_hash` the payloads too. It is checked right after the magic and the version, before any other field is read: a flipped bit anywhere — the step, a loss, a flag — or a truncated header is refused. It is integrity against corruption, not authenticity: whoever can rewrite the file can rewrite the hash.
-- **Every field is bounded** before use, and a refusal names the field: `step` ≤ `horizon_steps`; flags within the known set and consistent (a best payload only with a best state, exactly when `best_step` ≠ `step`; an accuracy only with a score); every stored loss finite; `best_step` ≤ `step`; `stale_evals` ≤ `step` (and, held by the engine, ≤ the run's `--patience`); `window` 1..20 and `window_count` ≤ `step`; `backend` a known one; and the file exactly as long as the header says — a short or a long one is refused.
-- **`corpus_hash` and `split_hash`** name the corpus and the compiled split the run trained on. The run binding's record counts are not the records: a corpus B with corpus A's record count would otherwise resume A's checkpoint and report A's validation loss as its starting point. A resume over another corpus or split is refused by name.
-- **`backend`** says whose bits the stored losses are (below), so a resume on the other backend is refused by name.
-- **The train-loss windows.** Without a validation split the gate compares the mean training loss of the run's first window of steps with the mean of its last. The windows used to be one call's, so a resume gated on its own steps only — from the final checkpoint, on none. They are the run's now and ride in every checkpoint: a resume from any step, the final one included, reaches the uninterrupted run's verdict on the same bits. These numbers cannot be re-measured (the losses were the training steps'); they have the header hash's integrity and nothing more.
+- **`header_hash`** covers every header byte and, through the payload hashes, the payloads, checked right after the magic and version.
+- **Every field is bounded** before use, a refusal naming the field: flags known and consistent (a best payload only with a best state and exactly when `best_step` ≠ `step`; an accuracy only with a score); `step` ≤ `horizon_steps` when a horizon is recorded; flagged losses finite; `best_step` and `stale_evals` ≤ `step` (and the engine holds `stale_evals` ≤ `--patience`); `backend` known; under the windows flag `window` in 1..20 and `window_count` ≤ `step`, without it both zero; and the file exactly as long as the header says.
+- **`plan_hash`** refuses the wrong plan (offsets into another arena layout would be garbage), **`persistent_size`** a layout drift, **`payload_hash`** bit rot — before a byte reaches the arena.
+- **The run binding** — shuffle stream and split counts — refuses a resume with another `--seed` or `--val-frac`, which would move the boundary and train on the first run's validation rows. Counts are not records, so **`corpus_hash` and `split_hash`** name the corpus and split, and **`backend`** whose bits the stored losses are: another corpus, split or backend is refused by name.
+- **The train-loss windows.** Without a validation split the gate compares the mean training loss of the run's first and last windows of steps; carried in every checkpoint, they give a resume the uninterrupted run's verdict. They cannot be re-measured, so the header hash is all that guards them.
 
-**The gate's losses are re-measured, not read.** On a resume with a validation split the engine scores the source model on the held-out records — the plan's initial image of the persistent segment, where LoRA's B is zero so the adapted function is the source's, through the evaluation a fresh run's first measurement takes — and the result must equal `val_initial_loss` (and its accuracy) bit for bit; the best state's loss is scored from the best payload the same way. A mismatch is a refusal naming the field. The restored segment is set aside for the passes and put back byte for byte. That costs one validation pass per resume, two when a best state is carried. Bit-for-bit holds only on the backend that measured them — the Metal backend's GEMMs differ from the CPU's in the last bits — which is why a checkpoint records its backend and a resume on the other is refused by name rather than compared at a tolerance: a tolerance is a band a forged number fits in, and a run that changes backend midway is neither backend's uninterrupted run.
+**The gate's losses are re-measured, not read.** `val_initial_*` is the source model's score, so a resumed gate still measures the whole update against it. On resume the engine re-scores the source model on the held-out records (the plan's initial image, where LoRA's B is zero) and requires `val_initial_loss` and its accuracy bit for bit; the best state is re-scored from the best payload alike. Bit for bit holds only on the measuring backend — which is why another backend is refused rather than compared at a tolerance: a tolerance is a band a forged number fits in.
 
-**An older checkpoint is refused**, naming both versions: a v3-v5 file cannot carry the bindings, and a resume that silently restarted instead would overwrite it at its first periodic checkpoint. Run again without `--resume` (or remove the file) to start afresh.
-
-Saving collects the leftovers a killed writer of the same path left — `<path>.tmp.<pid>.<n>` sidecars of processes that no longer exist, a full checkpoint's size each — and nothing else: a live process's sidecar is never touched.
+**An older checkpoint is refused**, naming both versions: a v3–v5 file cannot carry the bindings, and a resume that silently restarted would overwrite it at its first periodic checkpoint. Run again without `--resume` (or remove the file) to start afresh.
 
 ## Durability
 
-Model commits and checkpoints are written as synced sidecar files (`fcntl(F_FULLFSYNC)` on macOS, `fsync` elsewhere) followed by an atomic `rename` and a best-effort directory sync — the full liturgy, and why each step exists, is in [runtime.md](runtime.md). The contract to remember: a power cut leaves either the old file or the new file, never a torn one.
+Commits, checkpoints and reports go to a sidecar created exclusively under a unique name (`<path>.tmp.<pid>.<n>`), synced, atomically renamed over the destination, then the directory synced; the next write to the path collects a dead writer's sidecar, never a live one's ([runtime.md](runtime.md)). A power cut leaves the old file or the new one, never a torn one.
 
 ## To recap
 
-- Four formats, one philosophy: fixed layouts you can bounds-check before trusting, magic numbers so mix-ups die at byte 0, and hashes so corruption dies at load — while authentication remains the transport's job.
-- SMF is a model designed to be *patched* (absolute weight offsets survive compilation into the emit table); SDS is samples at computable offsets; SEEU is the entire training job as data; SEKP is the resumable slice of the arena, triple-guarded.
-- Every artifact is verified before its first byte is acted upon — the same boundary discipline as the code that reads them.
+- Four formats, one philosophy: layouts you can bounds-check before trusting, magic numbers so mix-ups die at byte 0, versions so a reader refuses what it cannot prove, hashes so corruption dies at load — and authentication left to the transport.
+- SMF is a model designed to be *patched*; SDS is samples at computable offsets; SEEU is the whole training job as data; SEKP is the resumable slice of the arena, bound to its plan, corpus and backend.

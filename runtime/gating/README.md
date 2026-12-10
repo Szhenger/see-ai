@@ -1,17 +1,17 @@
 # runtime/gating — what the gate weighs and keeps
 
-`gate.{h,cc}` (S7 #153): `GateState` holds three things:
+`gate.{h,cc}`: the engine runs the evaluations; this decides what each one
+means ([runtime.md](../../docs/runtime.md#the-gate-no-improvement-no-change)
+teaches the gate). `GateState` holds the source model's held-out score
+(measured once, by the first run), the best evaluated state (the persistent
+segment, its step, loss and accuracy) and patience (evaluations since the
+best improved). `Snapshot` makes the current state the best, `Observe`
+weighs one periodic evaluation, and `RestoreBest` copies the best back into
+the arena before merge and commit. Without a validation set, `LossWindows`
+holds the train-loss gate's first and last windows instead.
 
-- **The source model's held-out score.** It is measured once, by the first run, and carried through every checkpoint.
-- **The best evaluated state** (E9 #92): the persistent segment, its step, its loss and its accuracy.
-- **Patience:** the number of evaluations since the best last improved.
-
-It has three transitions:
-
-- `Snapshot` records the current state as the best.
-- `Observe` handles one periodic evaluation.
-- `RestoreBest` copies the best state back into the arena before merge and commit.
-
-The engine runs the evaluations; `GateState` decides what each one means. The state round-trips through a checkpoint (SEKP v5, and v6 for the train-loss gate's `LossWindows`) field for field; a resume re-measures the two losses in it rather than trusting the file (CR4 #221).
-
-The verdict itself (did the loss improve, did it improve by the margin, did accuracy hold) lives in `TrainReport::improved`, `ImprovedBy` and `AccuracyHeld`. The runner maps it to exit code 0 or 3.
+Both ride every checkpoint (SEKP) field for field, and a resume re-measures
+the stored losses rather than trusting the file. The verdict itself — did
+the loss improve, by the margin, did accuracy hold — is
+`TrainReport::improved`, `ImprovedBy` and `AccuracyHeld`; the runner maps it
+to exit 0 or 3.

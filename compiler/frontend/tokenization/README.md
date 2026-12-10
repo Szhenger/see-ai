@@ -1,54 +1,37 @@
 # frontend/tokenization — the training-data ingress
 
-The frontend's second input path (`docs/next-project/seeai.md` §3). The
-model path is `ingressor → accountant → topology → computation`; the data
-path is this directory, and the two meet at the accountant.
+The frontend's second input path: the model goes `ingressor → accountant →
+topology → computation`, the data comes through here, and the two meet at
+the accountant
+([compiler.md](../../../docs/compiler.md#the-data-path-the-corpus-is-an-input-too)).
+`corpus_ingress.{h,cc}` is only the compile-time driver. The stages
+themselves live in `source/tokenizer/` (`text_ingest` over
+`byte_level_bpe`), the tree the package vendors, so the device re-runs them
+on its own data; code placed here alone would never reach it.
 
-Stages, in order, each a pure deterministic function so the package can
-vendor them and the device's pipeline re-runs the same checks on its own
-data (security at every layer):
+1. **documents** — a `.txt` is one; a `.jsonl` has one `{"text"}` or
+   `{"prompt", "response"}` per line.
+2. **sanitize** — removes invalid UTF-8 bytes, control characters other than
+   tab, newline and carriage return, and the bidirectional override and
+   isolate characters; a document left empty is dropped. Nothing is
+   normalized: the core refuses a tokenizer that needs a normalizer.
+3. **deduplicate** — exact, by the sanitized bytes' hash; later twins
+   dropped.
+4. **encode** — byte-level BPE from the SMF tokenizer section only (no
+   `--tokenizer` flag exists); a document with no ids, or a chat pair with
+   no response ids, is dropped as degenerate.
+5. **pack** — documents joined by the document separator (the EOS, or
+   `<|endoftext|>` when the EOS is the ChatML turn end `<|im_end|>`), cut
+   into `S + 1`-id windows, never padded (every position is a loss target);
+   a window equal to an earlier one (ids and mask) is dropped before any
+   split.
 
-1. **ingress** — a bounded reader over raw text (or a pre-tokenized SDS
-   whose header carries the tokenizer hash).
-2. **normalize** — Unicode normalization as the model's tokenizer section
-   specifies.
-3. **sanitize / filter** — invalid UTF-8, control characters, bidirectional
-   overrides (removed from a `.txt` as from every `.jsonl` document, #222),
-   empty and degenerate records; every drop recorded by index and reason in
-   the manifest.
-4. **deduplicate** — exact, by record hash (near-duplicates are the Python
-   plane's job).
-5. **encode** — byte-level BPE from the SMF tokenizer section only (no
-   `--tokenizer` flag exists); proven bit-exact against the reference
-   tokenizer at export.
-6. **pack** — concatenate documents with the document separator (the EOS,
-   or `<|endoftext|>` when the EOS is the ChatML turn end `<|im_end|>`, #218)
-   and cut fixed S+1 windows;
-   never pad, because every position is a loss target; drop a window equal
-   to an earlier one (ids and mask) before any split (#222).
+Every dropped document is recorded by index and reason in the **manifest**,
+every dropped window counted. `seeml-update-compile --data` holds the corpus
+to the model (tokenizer identity, geometry, every id below the narrowest
+embedding table), writes raw text's `<out>/corpus.sds` and
+`<out>/corpus_manifest.json`, and pins the plan to the corpus by hash (v22
+`corpus_hash`, `kDataFlagCorpusPinned`): the device refuses any other.
 
-Where the code lives: the normalize, sanitize, deduplicate, encode and pack
-functions are implemented under `source/` (beside the contract check), the
-only tree the packaging phase vendors into a package; this directory is the
-compile-time driver that runs them over the user's corpus and fills the
-accountant's statistics. Code placed here alone would never reach the device.
-
-Artifact: a canonical SDS, its manifest, and its hash. The tokenizer
-definition's hash binds every corpus on both layers (plan header, SDS
-header). What this directory does **not** defend against, and says so on
-its screen: well-formed poisoned data — the gate and a held-out set the
-training source cannot influence are that defense.
-
-Where it stands (S2 #148, 2026-11-09): the stages are code —
-`source/tokenizer/text_ingest.{h,cc}` (sanitize, deduplicate, encode, pack,
-manifest) over `source/tokenizer/byte_level_bpe.{h,cc}` — and this directory's
-`corpus_ingress.{h,cc}` is the driver: `seeml-update-compile --data corpus.txt |
-corpus.jsonl | corpus.sds` runs them after topology, holds the corpus to the
-model (tokenizer identity, geometry, every id below the table), writes
-`<out>/corpus.sds` + `<out>/corpus_manifest.json` for raw text, pins the plan
-to the corpus by hash (plan v22 `corpus_hash`, `kDataFlagCorpusPinned`; the
-feeder contract refuses any other corpus) and fills the frontend screen's
-corpus rows. Normalization is the one stage with no code: the core refuses
-a tokenizer that needs one (SmolLM / GPT-2-class tokenizers have none). The
-device-side re-run of the stages on raw text is open: the sources are
-vendored into the package, but the emitted runner takes an SDS.
+Not defended here: well-formed poisoned data. The gate and a held-out set
+the training source cannot influence are that defense.

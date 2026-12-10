@@ -1,9 +1,8 @@
 # SeeAI House Style
 
-What the tree already does, written down (S8, #154). Where the tree is not
-yet uniform, the rule is stated and the gap is named. Layout is not written
-down here: it is what `clang-format` 19 makes of the committed `.clang-format`
-files (section 1, "Formatting").
+What the tree already does, written down. Where the tree is not yet
+uniform, the rule is stated and the gap is named. Layout is whatever
+`clang-format` 19 makes of it (section 1, "Formatting").
 
 ## 1. Two dialects, by subsystem
 
@@ -11,7 +10,7 @@ The dialect question is decided: **document per subsystem, do not rename.**
 
 | | Google style | SIR dialect (MLIR-flavoured) |
 |---|---|---|
-| Where | everything else: `seeml::update` (compiler), `seeml::update_rt` (runtime), `source/`, `tool/`, `test/` | `seeml::sir` only: `compiler/frontend/representation/` and `compiler/frontend/operator/` (13 files) |
+| Where | everything else: `seeml::update` (compiler), `seeml::update_rt` (runtime), `source/`, `tool/`, `test/` | `seeml::sir` only: `compiler/frontend/representation/` and `compiler/frontend/operator/` |
 | Functions and methods | `PascalCase` — `LoadSmf`, `ValidateInstruction` | `camelCase` — `appendOp`, `numOperands`, `replaceAllUsesWith`, `OpBuilder::gemm` |
 | Indent | 2 spaces, access specifiers at 1 | 4 spaces, access specifiers at 1 |
 | Programmer-contract violations | never `assert` (0 in `runtime/`, `source/`, `tool/`, and in the compiler outside SIR) | `assert(cond && "fn: what")` |
@@ -23,11 +22,10 @@ uint8_t`), `snake_case` file names, `SEEML_<PATH>_H_` include guards,
 includes by repository-rooted path (`"compiler/driver/update_compiler.h"`),
 `///` on declarations and a `// ====` banner that says what the file is for,
 80 columns. A conversion is a named cast (`static_cast`, `reinterpret_cast`):
-both build drivers compile with `-Wold-style-cast` under `-Werror`. Neither
-compiles the generated runner, `runtime/host/update_main.cc` — a package's
-own `build.sh` does, with `-Wall -Wextra` alone — so no build holds that
-file to this rule or to a dropped `[[nodiscard]]` result (section 2); it is
-held by review.
+both build drivers compile with `-Wold-style-cast` under `-Werror`. That
+includes the generated runner, `runtime/host/update_main.cc`, which both
+build as `seeml-model-update`; a package's own `build.sh` compiles it with
+`-Wall -Wextra` and no `-Werror`.
 
 **Formatting: the formatter is the rule.** The root `.clang-format` is the
 Google dialect at 80 columns; `compiler/frontend/representation/.clang-format`
@@ -36,8 +34,8 @@ dialect's indent. One command formats the tree:
 
     git ls-files -z '*.cc' '*.h' '*.mm' | xargs -0 clang-format-19 -i
 
-and the check is the same file list with `--dry-run -Werror` in place of
-`-i`, which exits non-zero on any file the formatter would change:
+and the check, which exits non-zero on any file the formatter would
+change, is:
 
     git ls-files -z '*.cc' '*.h' '*.mm' | xargs -0 clang-format-19 --dry-run -Werror
 
@@ -59,11 +57,12 @@ and the check is the same file list with `--dry-run -Werror` in place of
   is added there, by path.
 - **`// clang-format off` … `// clang-format on` fences a hand-laid table**,
   and only that: rows the formatter would explode to one item a line or
-  cannot lay out. Six today — the `OpCode` table with its operand comments
+  cannot lay out — the `OpCode` table with its operand comments
   (`source/plan/instruction.h`), the Metal pipeline ids and their kernel
-  names (`runtime/executor/metal_backend.mm`), the two X-macro field lists
-  of `tool/seeml_abi.cc`, the header field list of `tool/seeml_seeu_dump.cc`
-  and the report's format string in `tool/seeml_update_compile.cc`. The
+  names (`runtime/executor/metal_backend.mm`), the X-macro field lists of
+  `tool/seeml_abi.cc`, the header field list of `tool/seeml_seeu_dump.cc`
+  and the report's format string in `tool/seeml_update_compile.cc`
+  (`git grep -n 'clang-format off'` lists them). The
   Metal shader source (`runtime/executor/metal_kernels.h`) needs no fence: it
   is raw string literals, which the formatter does not enter.
 - `.git-blame-ignore-revs` names the commit that reformatted the tree:
@@ -94,7 +93,9 @@ methods to `seeml::sir` or camelCase ones anywhere else.
   submitter; one `mmap` failure surfaces as `std::bad_alloc`).
 - **`[[nodiscard]]` on every function that returns `std::expected`**, and
   on diagnostic builders. The headers of `compiler/` and `runtime/` hold to
-  this but for five declarations; `source/` and `tool/` hold to it too, and
+  this but for `DeadCodeElimination::Run`, `IngestCorpus`,
+  `MetalGemmRunner::Create` and `StepProfiler`'s two program hooks;
+  `source/` and `tool/` hold to it too, and
   there it also covers the `…Violation` checks, the strict parsers, the
   bounds helpers and the durable-I/O calls whose `bool` is a write's fate.
   A result dropped on purpose (a best-effort close) says so with `(void)`.
@@ -138,10 +139,11 @@ The six build-host CLIs (`seeml-update-compile`, `seeml-seeu-dump`,
 | `2` | a bad command line — unknown flag, stray argument, missing value, a value that does not parse or is out of bound, contradicting flags — refused before any model or plan is read |
 
 The generated `model_update` runner extends the table: `0` committed, `1`
-runtime error, `2` bad arguments, `3` rejected by the regression gate
-(device untouched), `4` committed but `--report` / `--loss-log` not written,
-`5` stopped by a signal at a step boundary (resumable). SeeTest suites: `0`
-no test failed, `1` a test failed, `2` usage or an empty selection.
+failed (model untouched), `2` bad arguments, `3` rejected by the regression
+gate (model untouched), `4` committed but `--report` / `--loss-log` not
+written, `5` stopped by SIGINT or SIGTERM at a step boundary (resumable).
+SeeTest suites: `0` no test failed, `1` a test failed, `2` usage or an
+empty selection.
 
 In a tool, the two refusals are two functions — `Usage(msg)` returns 2,
 `Fail(msg)` returns 1 — and `main` returns their result.
@@ -154,10 +156,11 @@ too; its command-line errors are right, its run-time failures are not yet 1.
 - **`std::unique_ptr` owns; a raw pointer or reference never does.** A
   `Block` owns its `Operation`s and `Value`s; `Value*` / `Operation*`
   handed around the passes are borrowed and live as long as the block.
-  There is no `std::shared_ptr` in the tree and no `delete`; the two
-  `new`s are deliberately leaked function-local statics.
+  There is no `std::shared_ptr` in the tree and no `delete`; a bare `new`
+  is either a deliberately leaked function-local static (the worker pool,
+  autodiff's VJP table) or handed straight to a `std::unique_ptr`.
 - **A view is a `std::span`** (or `std::string_view`): accessors return
-  `std::span<const T>`, not a container reference or a copy. About thirty
+  `std::span<const T>`, not a container reference or a copy. Some
   `(const uint8_t* data, size_t size)` parameter pairs remain; new
   signatures take a span.
 - File-supplied offsets and counts go through the overflow-checked helpers
@@ -169,9 +172,10 @@ too; its command-line errors are right, its run-time failures are not yet 1.
   (`source/platform/durable.h`: `CreateForWrite`, or `OpenStreamForWrite`
   for a stdio stream) states the mode — 0644, narrowed by the umask —
   and `test/tool/file_mode_test.py` holds the tree to having no creating
-  `fopen`. Not yet uniform: six `std::ofstream` sites (the emitter's three
-  package files, `SaveSds`, the staged corpus and `--dump-sir`) create
-  files the way `fopen` did; new code uses the seam.
+  `fopen`. Not yet uniform: the `std::ofstream` sites — the emitter's
+  three (its file writer, the embedded-plan TU and the plan file),
+  `SaveSds`, the staged corpus and `--dump-sir` — create files the way
+  `fopen` did; new code uses the seam.
 - `source/` is what both halves share and neither owns: the compiler and
   the runtime include it, and the runtime never includes the compiler.
   The compiler includes the runtime in three places, each to run the
@@ -205,7 +209,7 @@ too; its command-line errors are right, its run-time failures are not yet 1.
   `ScopedTempDir`. A golden changes only by an explicit regenerate step,
   in the commit that explains why.
 - Most suites open with `using namespace seeml::update;`. Per-symbol
-  `using` declarations are the direction (#154); new suites use them.
+  `using` declarations are the direction; new suites use them.
 - Python tests (`test/tool/*_test.py`) are `unittest`, standard library
   first. One that needs a built binary skips without it, with a reason
   the skip guard of CI's end-to-end job matches (`no built …`) — there the

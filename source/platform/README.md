@@ -1,29 +1,31 @@
 # source/platform — the OS seam
 
-S7 (#153) creates the platform seam that `seeai.md` §6 calls for. It is
-header-only, so the package vendors it as it is. It is POSIX now, keeping
-the Win32 branches the tree already had.
+The OS calls the runtime makes, header-only so the package vendors them as
+they are.
 
-- **`file_map.h`:** `FileMapping`, a move-only mapped region, and `MapFile`.
-  The engine uses it to map the source model read-only and the plan beside
-  the binary copy-on-write.
-- **`memory.h`:** `DetectHostMemoryBytes`, the host's physical memory, used
-  by the compiler's resource contract and the loader's arena refusal.
-  `PeakRssBytes`, the process's resident peak, used by the runtime screen and
-  seeml-bench.
-- **`durable.h`:** every OS call the storage role makes (#202 item 4).
-  - The sidecar write: `CreateExclusive`, `StreamOver`, `WriteSome`,
-    `SyncFile`, `CloseFile`, `RemoveFile`.
+- **`file_map.h`:** `FileMapping`, a move-only mapped region, and `MapFile`:
+  the source model read-only, the plan beside the binary copy-on-write.
+- **`memory.h`:** `DetectHostMemoryBytes` (the compiler's resource contract,
+  the loader's arena refusal) and `PeakRssBytes` (the runtime screen,
+  `seeml-bench`).
+- **`durable.h`:** every OS call the storage role makes.
+  - The sidecar: `CreateExclusive` (only creates: an existing name, a
+    symlink included, refuses), `StreamOver`, `WriteSome`, `SyncFile`,
+    `CloseFile`, `RemoveFile`; plain writes: `CreateForWrite`,
+    `OpenStreamForWrite`.
   - The replace: `AtomicReplace`, `ParentDirectory`, `SyncParentDirectory`.
   - The in-place edit: `SyncStream`, `SeekStream` (64-bit).
   - The commit lock: `TryLockExclusive`, `ReleaseLock`.
-  - `ProcessId`.
+  - Dead writers: `ProcessId`, `ListDirectory`, `ProcessMayBeAlive` (true on
+    any doubt). `DurableTrace` records the steps' order for tests.
 
-`runtime/storage/durable_io.cc` keeps the discipline (write, sync, replace,
-persist the replace) and the CR4 fault injection, which sits just before
-`WriteSome`. It makes no direct OS call.
+`runtime/storage/durable_io.cc` keeps the discipline and makes no POSIX or
+Win32 call of its own. Each staged write goes to an exclusively created
+sidecar `<path>.tmp.<pid>.<n>`, is synced and renamed over its destination,
+and the directory is synced; the next commit to a path removes only the
+sidecars whose process is gone
+([runtime.md](../../docs/runtime.md#why-just-write-the-file-is-a-bug)).
 
-The POSIX bodies are the ones CI runs. The Win32 bodies are the ones the
-storage writer carried, moved unchanged, but no CI job builds Windows. A
-Win32 port proves them together with the storage commit proof that §9
-names as a follow-up.
+CI runs the POSIX bodies. The Win32 branches in `durable.h` are untested:
+Windows is unsupported, and the tree does not build there as written
+(`SPECIFICATION.md` §12).

@@ -2,32 +2,27 @@
 
 ## A virtual machine whose instruction set is *training*
 
-A CPU fetches an instruction, decodes it, executes it, repeats — and nothing
-says the machine doing that must be hardware. SeeAI's runtime is a virtual
-machine whose opcodes happen to be forward passes, gradients, and optimizer
-steps. It is the **zero-dependency** half of the product: the code vendored
-into every emitted package and run on the device. No framework, no allocator
-churn, no graph library — because the [compiler](../compiler/README.md)
-already decided everything. What's left on the device is deliberately
-boring: one allocation, one thread pool, three fixed instruction streams,
-and a dispatch loop.
+SeeAI's runtime is a virtual machine whose opcodes happen to be forward
+passes, gradients and optimizer steps — the **zero-dependency** half of the
+product, vendored into every package and run on the device. The
+[compiler](../compiler/README.md) already decided everything, so what's
+left is deliberately boring: one pre-planned arena (a single 16
+KiB-aligned allocation the loader makes, and the only memory the plan
+writes), one thread pool, four fixed programs (train, eval, merge, step),
+and a dispatch loop. Its real job, beyond executing, is refusing to execute
+anything it cannot first prove safe.
 
-But "boring" is *earned*. The runtime's real job, beyond executing, is
-refusing to execute anything it cannot first prove safe. It is partitioned
-in the same fashion as the compiler — subsystems by role, folders by
-discipline, façade headers where units split — with `dispatcher/` playing
-the driver's role. The roles are named in the vocabulary of virtual
-machines and operating systems (`docs/next-project/seeai.md` §6); the
-lifecycle reads host → loader → verifier → pipeline → dispatcher/executor →
+The subsystems are named in the vocabulary of virtual machines and operating
+systems: host → loader → verifier → pipeline → dispatcher/executor →
 gating → storage, with the profiler reporting throughout.
 
 ```
 runtime/
-  host/                   the package entry point: flags, exit codes,
-                          cooperative cancellation, the raw-text feeder
-    update_main.cc        the generated runner the packaging phase vendors
-  loader/                 plan load: map, seal, header, source hash, resource
-                          contract, the one arena allocation
+  host/                   the package entry point (README)
+    update_main.cc        the generated runner: flags, exit codes, cancellation,
+                          raw-text ingest
+    no_embedded_plan.cc   the empty plan symbols of the disk mode
+  loader/                 plan load: seal, header, contracts, the arena (README)
     plan_loader           decode the plan, allocate the arena
     contract              the load-time boundary proofs
   verifier/               load-time bounds proof of every instruction
@@ -35,51 +30,47 @@ runtime/
   pipeline/               corpus decode and pipelined batch staging
     dataset               SDS load, shuffle/split, token records
     batch_pipeline        stage the next batch while this step computes
-  dispatcher/             the VM dispatch loop and the train loop
+  dispatcher/             the train loop and the engine's phases
     update_engine         load -> train -> gate -> merge -> commit
-  executor/               the kernel library the dispatcher runs
+  executor/               the kernels the dispatcher runs
     update_kernels.h      façade over the families below
     kernel_policy.h       the determinism + aliasing contract
     gemm elementwise activation normalization loss optimizer attention
-    metal_gemm            (Apple-only) GPU GEMM dispatch harness
-  gating/                 the accept-or-refuse decision
+    backend               the ExecutorBackend seam
+    cpu_backend           the reference backend
+    metal_backend         (Apple) the GPU backend, metal_kernels.h its kernels;
+                          metal_backend_stub.cc elsewhere
+    metal_gemm            (Apple) a GPU GEMM test harness, not vendored
+  gating/                 the accept-or-refuse state (README)
     gate                  the best state, patience, the train-loss windows
   storage/                durable state — checkpoints, atomic commits
-    checkpoint durable_io
-  profiler/               instrumentation and the runtime screen
-    runtime_screen step_timings kernel_profile energy_meter
-  diagnostics/            errors, partitioned by process (the module names
-                          are diagnostic-unit identifiers and do not move)
+    checkpoint checkpoint_format.h durable_io
+  profiler/               instrumentation and the runtime screen (README)
+    runtime_screen step_timings.h kernel_profile.h energy_meter.h
+  diagnostics/            errors, partitioned by process (diagnostic.h; the
+                          module names are unit identifiers and do not move)
     feeding/ validating/ executing/ persisting/
 ```
 
 ## The update, phase by phase
 
-Read `dispatcher/` as the spine (S7, #153, moved the loader, the gate and the profiler into their own directories; the engine calls them). **Load** checks the plan's identity and
-integrity, then re-proves — through **`verifier/`** — that every operand of
-every instruction is in bounds, so the hot loop can later dispatch *blindly*.
-**Train** pulls batches from **`pipeline/`** (which stages batch *s+1* while
-step *s* runs) and executes the train stream through **`executor/`**. **Gate**
-runs the eval program before and after; no improvement means the device is
-left untouched. **Merge** materializes each adapter's delta, and **Commit**
-adds those deltas onto the source file's pristine weights and writes the
-result through **`storage/`** — fsync then atomic rename, so a power cut
-leaves the old file or the new one, never a torn one.
+Read `dispatcher/` as the spine: **load** (identity, integrity, and through
+**`verifier/`** every operand of every instruction proven in bounds, so the
+hot loop dispatches *blindly*), **train** (batches from **`pipeline/`**
+through **`executor/`**), **gate**, **merge**, and **commit** through
+**`storage/`** — sync, then atomic rename, so a power cut leaves the old
+file or the new one, never a torn one.
 
-Two properties hold across all of it, and both are contracts the tests pin:
-execution is **bitwise-deterministic** at any thread count (the executor
-chunks work by problem shape, never by worker count), and every data-
-dependent index — a class label, a token id — is proven inside its bound at
-load, so a validated program can gather and index without a single runtime
-check.
+Two contracts hold across all of it, and the tests pin both. The CPU backend
+is **bitwise-deterministic** at any thread count (work is chunked by problem
+shape, never by worker count); Metal is bitwise run-to-run on its device and
+agrees with the CPU at tolerance. And every data-dependent index — a class
+label, a token id — is proven inside its bound before anything executes.
 
 ## Where to go next
 
-This is the map; the walkthrough is in
-**[docs/runtime.md](../docs/runtime.md)** — load-time validation as a safety
-proof, why naive kernel formulas explode and how these stay numerically
-stable, the deterministic parallelism, the producer-consumer pipeline, and
-storage that survives a power cut. The plan format it consumes is in
-[docs/formats.md](../docs/formats.md); the compiler that produces it is in
-[docs/compiler.md](../docs/compiler.md). Every subsystem here has a matching
+This is the map; the walkthrough — load-time validation as a safety proof,
+stable kernels, deterministic parallelism, the pipeline, storage that
+survives a power cut — is **[docs/runtime.md](../docs/runtime.md)**. The plan
+format is in [docs/formats.md](../docs/formats.md), and each subsystem's
 suite under [test/runtime/](../test/README.md).
