@@ -1,6 +1,12 @@
 # The measurement ledger
 
-Every dated section of [`docs/benchmarks.md`](../benchmarks.md) names the
+Two archives here keep the documentation's history verbatim, frozen at
+commit `4eb1138`: [`benchmarks-history-to-2026-12.md`](benchmarks-history-to-2026-12.md)
+(every dated section that used to live in `docs/benchmarks.md`) and
+[`roadmap-history-to-2026-12.md`](roadmap-history-to-2026-12.md) (the
+roadmap as it stood). The table below names their sections.
+
+Every dated section of the benchmarks archive names the
 `out/` directory its run wrote. `out/` is ignored by git and exists on one
 machine, so this directory carries, by the same name, the files a
 section's numbers are read from: the frontier harness's JSON
@@ -12,7 +18,7 @@ curves stay in `out/` (102 GB on 2026-10-22). Home-directory prefixes in
 the copies are written `~`. Added 2026-10-22; a section that lands after
 that date commits its summaries here in the same change.
 
-| `docs/benchmarks.md` section | ledger directory | the files its numbers come from |
+| benchmarks section (now in the archive) | ledger directory | the files its numbers come from |
 |---|---|---|
 | The frontier row, measured (2026-09-22) | `frontier-2026-09-22/` | `summary.json` (every row, every stack) |
 | The relaxed GEMM family on Metal, measured (F2 #130, 2026-10-15) | `f2-2026-10-15/` | `metal.json` (the matrix), `plan_metal.json`, `pkg_exact/report.json`, `pkg_relaxed/report.json`, `pkg_relaxed/numerics_certificate.json` |
