@@ -2,7 +2,7 @@
 
 ## The Shape of the Workflow
 
-SeeAI compiles an on-device model update *ahead of time*: LoRA adapters are grafted onto a frozen model, the backward pass and optimizer are synthesized as a fixed instruction stream bound to a pre-planned arena, and the result is executed on-device by a zero-dependency VM. One `.seeu` plan = one complete, gated, resumable, atomically-committed update.
+How do you fine-tune a model on a phone without shipping PyTorch to it? You do the hard part *ahead of time*. SeeAI grafts LoRA adapters onto a frozen model, synthesizes the backward pass and the optimizer as a fixed instruction stream bound to a pre-planned arena, and hands the device a zero-dependency VM that executes it. One `.seeu` plan is one complete update: gated, resumable, committed atomically.
 
 The workflow has three steps on two machines:
 
@@ -12,23 +12,19 @@ build host:  1. export   PyTorch model  ──▶  model.smf (+ corpus.sds)
 device:      3. update   model.smf + corpus.sds  ──▶  updated.smf, or no change at all
 ```
 
-Notice what does *not* travel to the device: PyTorch, Python, this repository. The device receives a folder that builds with any C++23 compiler. If you want to understand what each step does internally, [compiler.md](compiler.md) and [runtime.md](runtime.md) go deep; the binary files exchanged between the steps are specified in [formats.md](formats.md). This document just gets you running.
+Notice what does *not* travel to the device: PyTorch, Python, this repository. The device receives a folder that builds with any C++23 compiler. [compiler.md](compiler.md) explains the compile, [runtime.md](runtime.md) the device, [formats.md](formats.md) the files, the [glossary](../README.md#glossary) the terms; this document is the reference for every flag, exit code and screen.
 
 ## Step 1: Export the Model (build host, PyTorch)
 
-The exporter needs Python 3 with PyTorch and NumPy on the build host. The stack it is developed and tested on is CPython 3.14.7 with PyTorch 2.14 and NumPy 2.5 (`pip install -r tool/requirements-pinned.txt`); it also runs on anything down to Python 3.9, NumPy 1.17 and torch 1.7 (`tool/requirements.txt` states those floors), and the compiler reads every SMF/SDS file any version has written. Export streams the model straight from the framework's arrays to disk, so a 500 MB model needs about 500 MB, not several times that. Nothing on the device side touches Python.
-
-The quickest start — a demo model, teacher, and synthetic corpus in one command:
+The exporter, `tool/export_model.py`, needs Python 3.9 or later with NumPy, and PyTorch for a PyTorch model (`tool/requirements.txt` states the floors; `pip install -r tool/requirements-pinned.txt` installs the tested stack). It streams the weights straight to disk, so a 500 MB model needs about 500 MB. Nothing on the device touches Python. The quickest start is a demo:
 
 ```bash
 python3 tool/export_model.py --demo out/
 ```
 
-This writes `model.smf` (a small `Linear(16,32) → ReLU → Linear(32,4)` classifier), `teacher.smf` (a wider sibling, for distillation experiments), and `corpus.sds` (2,048 labeled samples). Everything downstream can be tried against these three files.
+This writes `model.smf` (a `Linear(16,32) → ReLU → Linear(32,4)` classifier), `teacher.smf` (a wider sibling, for distillation) and `corpus.sds` (2,048 labeled samples). `--demo-decoder out/` writes a token-native decoder instead, `decoder.smf` and `decoder_corpus.sds`, with NumPy only; pass those names to the later steps. Every demo dimension is a flag, and the defaults reproduce the classic demos byte for byte. For `--demo`: `--width` (32), `--depth` (1 hidden layer), `--samples` (2048), `--seed` (0) and `--corpus-kind class|dense|none` (class; `none` is the unlabeled corpus `--loss kl` wants). For `--demo-decoder`: `--vocab` (50), `--heads` (4), `--seq-len` (8), `--blocks` (2), `--ffn` (2 × width), `--width` (32), `--samples` (192 records), `--seed` (0) and `--rope-base` (the rotary θ, 10000; 500000 for Llama 3, 1000000 for Qwen). A flag that cannot apply to the requested mode is an error (exit 2). `--corpus data.npz out.sds` converts saved NumPy arrays (`records` for a token corpus; `inputs` + optional `labels` for a feature corpus) into an SDS.
 
-Every demo dimension is a flag, so randomized experiments need no bespoke script: `--width`, `--depth`, `--samples`, `--seed`, and `--corpus-kind class|dense|none` (`none` writes the unlabeled corpus that `--loss kl` distillation wants) for `--demo`; add `--vocab`, `--heads`, `--seq-len`, `--blocks`, `--ffn`, and `--rope-base` (the rotary θ — 10000 by default, 500000 for Llama 3, 1000000 for Qwen; written per Rope op as SMF v5 `attr1` and lowered into the plan verbatim) for `--demo-decoder`. Defaults reproduce the classic demos byte-for-byte, and — as with `seeml-update-compile` — a flag that cannot apply to the requested mode is a hard error (exit 2), never silently ignored. There is also `--corpus data.npz out.sds`, which converts saved NumPy arrays (`records` for token corpora; `inputs` + optional `labels` for feature corpora) into an SDS file without writing any Python.
-
-For your own model, use the two functions the script exports:
+**Your own model.** Use the two functions the script exports:
 
 ```python
 from export_model import export_smf, export_sds
@@ -36,9 +32,9 @@ export_smf(sequential_model, "model.smf")   # Linear/ReLU/GELU/SiLU/LayerNorm
 export_sds(inputs, labels, "corpus.sds")    # labels: int32 classes, dense f32, or None
 ```
 
-The exporter accepts an `nn.Sequential` of `Linear`, `ReLU`, `GELU`, `SiLU`, and `LayerNorm` modules — anything else is a loud `ValueError`, not a silent skip. The exporter also refuses a model the device would compute differently (P7, #96): the device's GELU is the tanh approximation, so a plain `nn.GELU()` — PyTorch's default, the erf form — is an error that names the fix (`nn.GELU(approximate='tanh')`, or `export_smf(..., gelu_tanh_ok=True)` to accept a drift of up to 4.7e-4 per activation); and a `LayerNorm`'s own `eps` is written into the file (SMF v6) whenever it is not 1e-5, as is a Hugging Face checkpoint's `rms_norm_eps` under `--hf`. One detail worth knowing so the format makes sense later: PyTorch stores a `Linear`'s weight as `[out, in]`, but SMF's `MatMul(x, W)` wants `[in, out]`, so the exporter transposes on the way out. Labels: pass int32 class indices for cross-entropy, dense float vectors for MSE, or `None` for a distillation corpus (the teacher provides the targets).
+The exporter accepts an `nn.Sequential` of `Linear`, `ReLU`, `GELU`, `SiLU` and `LayerNorm`; anything else is a loud `ValueError`. It refuses a model the device would compute differently: the device's GELU is the tanh approximation, so PyTorch's default erf `nn.GELU()` is an error that names the fix — `nn.GELU(approximate='tanh')`, or `export_smf(..., gelu_tanh_ok=True)` to accept a drift of up to 4.7e-4 per activation. A `LayerNorm`'s `eps` is written into the file when it is not 1e-5. PyTorch stores a `Linear`'s weight as `[out, in]` and SMF's `MatMul(x, W)` wants `[in, out]`, so the exporter transposes. A distillation corpus has no labels: the teacher provides the targets.
 
-**Token-native decoders.** For a decoder transformer that consumes raw token ids (SMF v4+; the writer emits v5, which adds the per-op RoPE base), export the frozen embedding table alongside the blocks, and a corpus of plain ids — no labels, no embedded vectors:
+**Token-native decoders.** A decoder that consumes token ids is exported with its frozen embedding table, and its corpus is plain ids:
 
 ```python
 from export_model import export_token_decoder_smf, export_token_sds
@@ -47,7 +43,9 @@ export_token_decoder_smf(embedding, blocks, head, "decoder.smf",
 export_token_sds(records, "decoder_corpus.sds")    # records: [N, S+1] i32
 ```
 
-**Importing a Hugging Face decoder.** A local Llama-class checkpoint directory (`llama`, `qwen2`, SmolLM2 — `config.json` plus `model.safetensors` or its shard index) becomes a token-native SMF with NumPy alone:
+The writer stamps the lowest SMF version that can carry the model (v4 for a token-native one). Each record is `S + 1` ids: the runtime feeds the first `S` and takes next-token labels from the shifted view. Because `--data-batch` counts *rows* (tokens), it must be a multiple of `seq_len`.
+
+**Importing a Hugging Face decoder.** A local Llama-class checkpoint directory — `llama`, `qwen2` or SmolLM2, with `config.json` and `model.safetensors` or its shard index — becomes a token-native SMF with NumPy alone (`--seq-len` is required):
 
 ```bash
 huggingface-cli download HuggingFaceTB/SmolLM-135M            # once; any local dir works
@@ -55,21 +53,15 @@ python3 tool/export_model.py --hf <model_dir> smollm.smf --seq-len 128 \
   --text-corpus docs.txt docs.sds --hf-parity
 ```
 
-The walk transposes every Linear to `MatMul(x, W)` layout, repeats grouped-query k/v heads to one per query head (the format carries no KV heads yet), permutes q/k features within each head from Hugging Face's rotate-half RoPE pairs `(c, c + d/2)` to SeeAI's interleaved `(2c, 2c+1)` (the scores are a dot product over `d`, so a permutation applied to both sides is exact), carries `rope_theta` per Rope op, adds Qwen2's q/k/v biases as `AddBias` ops, and ties `w_head` to the embedding when the checkpoint does. What it refuses, loudly: a non-SwiGLU block, `rope_scaling`, MLP biases, a `--seq-len` past `max_position_embeddings`, and an `rms_norm_eps` other than the runtime's fixed `1e-5` (Qwen2's `1e-6` is a drift; `--allow-eps-drift` accepts it knowing step 0 will not equal the source model — the attribute is P7, #96). Two tier-2 extras: `--text-corpus` tokenizes a UTF-8 file with the checkpoint's `tokenizer.json` into `S + 1`-token records (needs `tokenizers`; the whole text, whatever truncation or padding the file stores), and `--hf-parity` runs a NumPy forward with SeeAI's exact semantics against `transformers` on seeded random tokens and prints the max logit delta (SmolLM-135M: `6.4e-05` at `S = 128`; needs torch + transformers). Neither is needed to import.
+The walk transposes every Linear, repeats grouped-query k/v heads (the format has no KV heads yet), and permutes q/k features from rotate-half RoPE pairs `(c, c + d/2)` to SeeAI's interleaved `(2c, 2c+1)` — exact, since both sides of the dot product are permuted alike. It carries `rope_theta` and `rms_norm_eps` (SMF v6), adds Qwen2's q/k/v biases, and ties `w_head` to the embedding when the checkpoint does. It refuses a non-SwiGLU block, `rope_scaling`, MLP biases, and a `--seq-len` past `max_position_embeddings`. `--allow-eps-drift` is accepted for old scripts and ignored.
 
-**The tokenizer travels with the model (SMF v7, S2 #148).** The import writes the checkpoint's `tokenizer.json` into the SMF as a *tokenizer section* — the vocabulary as bytes, the merges in rank order, the special tokens, eos / bos, the chat template verbatim — so the compiler, and later the device, can turn raw text into the ids that model was trained on with no Python and no `--tokenizer` flag: the section is the only source. The core implements byte-level BPE with the GPT-2 split pattern (SmolLM, SmolLM2, GPT-2-class checkpoints; the `Digits` splitter included); a tokenizer that needs anything else — a normalizer, an explicit split regex (Qwen2), byte fallback, a non-BPE model, a stored `truncation` or `padding` — is **refused at export, by name**, and `--no-tokenizer` exports the weights alone (the model then takes pre-tokenized corpora only). `--tokenizer-parity` proves the section: it runs the core's encoder (`build/seeml-tokenize`) and the `tokenizers` package over the golden adversarial corpus (`test/fixtures/tokenizer/adversarial.txt`: scripts, digits, whitespace runs, control characters, every special token in and out of context) and refuses the export on the first id that differs. A `--text-corpus` written beside a section-bearing model carries the section's hash (SDS v3), which the compiled plan and the device check: a corpus encoded by another tokenizer is refused, because its ids would mean other strings. `seeml-tokenize model.smf --info` prints the section's summary and hash; `seeml-tokenize model.smf text.txt` prints the ids.
+**The tokenizer travels with the model (SMF v7).** The import writes `tokenizer.json` into the SMF as a *tokenizer section*, so the compiler and the device turn raw text into this model's ids with no Python. The core implements byte-level BPE with the GPT-2 split pattern (SmolLM, SmolLM2, GPT-2-class checkpoints); a tokenizer that needs anything else — a normalizer, an explicit split regex, byte fallback, a non-BPE model, a stored `truncation` or `padding` — is refused by name (exit 2). Qwen2's is one (its `NFC` normalizer is named first), so a `qwen2` checkpoint imports only with `--no-tokenizer`: the weights alone, for pre-tokenized corpora. Three tier-2 extras are optional. `--text-corpus TEXT OUT_SDS` tokenizes a UTF-8 file into `S + 1`-token records (needs `tokenizers`), always the whole text, stamped with the section's hash (SDS v3) so the plan and the device refuse another tokenizer's ids. `--tokenizer-parity` runs the core's encoder (`build/seeml-tokenize`) and `tokenizers` over `test/fixtures/tokenizer/adversarial.txt` and withdraws the export on the first id that differs. `--hf-parity` compares a NumPy forward with SeeAI's semantics against `transformers` (needs torch); a max logit delta above `1e-3 × (1 + max |logits|)` is a wrong conversion, and the export is withdrawn (exit 2). `seeml-tokenize model.smf --info` prints the section's summary, hash and document separator; `seeml-tokenize model.smf text.txt` prints the ids.
 
-**The export is verified, not trusted (S4 #150).** Beside the SMF the import writes `<model>.smf.export.json`: the file's ContentHash64, the tokenizer section's hash, and what parity this export proved — the ids `--tokenizer-parity` compared against the reference tokenizer, the max logit delta `--hf-parity` measured against `transformers` (each marked run or not run). A delta is a parity only within `1e-3 × (1 + max |logits|)`: above it the conversion is wrong, not rounded, and the export is withdrawn (exit 2) rather than recorded as checked. The compiler reads the report strictly, holds both hashes to the model it loaded, and records the report's hash and the figures in the plan's metadata (the frontend screen's `exporter report` row, `identity.export_report_hash` in `--report`). A model that carries a tokenizer section — an imported checkpoint — is **refused without its report**, and a report that describes other bytes (the model was edited, or the report belongs to another export) is refused wherever it is found; keep the two files together when you move a model. The report records what was proven; inside that bound it sets no further threshold on the logit delta — how close is close enough stays with whoever reads the row. The device's committed model (`--out`) keeps the tokenizer section, so the runner writes `<out>.export.json` for it — the committed file's hash, the tokenizer parity carried over from the plan's metadata (the section is copied byte for byte), the logits parity marked not run (the weights are no longer the checkpoint's) — and a second fine-tune compiles from it.
-
-**Raw text at compile time (`--data`).** With the section in the model, the compiler takes the training data itself: `seeml-update-compile ... --data docs.txt` (one document: sanitized — invalid UTF-8, control characters other than tab / newline / CR, bidi controls removed and counted, nothing normalized —, so a clean file in which no window repeats gives byte-for-byte the ids `--text-corpus` writes), `--data chats.jsonl` (one `{"text": ...}` per line: each document sanitized as a `.txt` is, empty and exactly duplicated documents dropped, documents joined by the document separator — the EOS, or `<|endoftext|>` on a model whose EOS is the ChatML turn end `<|im_end|>` (#218; `seeml-tokenize model.smf --info` prints it)) or `--data corpus.sds` (pre-tokenized, held to the model, never modified). For both raw-text kinds a window byte-identical to an earlier one is dropped before any split (the first kept; `dropped_duplicate_windows` in the manifest), so with `--val-frac` no held-out record has a twin in training; for a given `.sds` the frontend's `held-out twins` row and the report's `data.held_out_twins` count the held-out records that do. Exact duplicates only: near-duplicates are not detected. Raw text becomes `<out>/corpus.sds`, the canonical corpus, beside `<out>/corpus_manifest.json` (every dropped document by index and reason, the sanitizer's counts, the windows that straddle a document boundary). The plan is **pinned** to that corpus: its header carries the corpus hash and the device refuses any other file, so the records the accountant counted are the records that train. The frontend screen then carries the corpus rows — records, tokens, distinct ids of the vocabulary, loss targets, batches per epoch, the epochs the step budget covers, the labels' unigram entropy (the loss an input-blind model reaches) — and the report's `data` object names the corpus and its hash. Without `--data` the plan takes any corpus of the right geometry, as before.
-
-**The validation set is compiled, and the loss can be masked (S3 #149).** `--val-frac F` beside `--data` draws the held-out records at compile time — a seeded Fisher–Yates over the corpus's records (`--split-seed S`, default 0), deduplicated first for raw text, duplicate windows included, so no held-out record has a byte-identical twin in training — and writes the seed, the fraction and a hash of the held-out indices into the plan. The device recomputes the same function from the same corpus and refuses one that does not yield it, so the gate scores the set the compile decided, not one the data source chose; two compiles of the same corpus and seed name byte-identical splits, and the frontend screen's `validation` row and the report's `data` object name the set and its hash. For instruction data, a `.jsonl` line may be `{"prompt": ..., "response": ...}`: the pipeline renders it through the ChatML template (`<|im_start|>user\n…<|im_end|>\n<|im_start|>assistant\n` then the response and `<|im_end|>\n`; the section must name both markers as special tokens), marks the response's positions as the loss targets, drops as degenerate a record whose response is empty or encodes to no ids (its end marker would be the only target; `dropped_degenerate` and the drop's index and reason in the manifest, on the device as at compile time), drops windows with no target, and writes a masked SDS v3. The plan then carries the **masked cross-entropy** (opcodes 51 / 52): the mean over target positions alone, zero gradient at the prompt, accuracy judged on targets alone, the header's masked-loss flag binding plan and corpus (a plain plan refuses a masked corpus and the reverse). `--masked-loss` compiles the masked objective for a plan that will be fed a masked corpus later; plain-text plans are untouched and bit-identical. The frontend screen's `loss targets` row says how many positions count.
-
-Each corpus record is `S + 1` ids: the runtime feeds the first `S` and derives next-token labels from the shifted view, and the embedding gathers on-device. `python3 tool/export_model.py --demo-decoder out/` writes a working example of both files — `decoder.smf` and `decoder_corpus.sds` (NumPy only — no PyTorch needed); the corpus is deliberately *not* named `corpus.sds`, so both demos can share one output directory. Pass those names to the compile and update steps below in place of `model.smf` / `corpus.sds`. Remember that `--data-batch` counts *rows* (tokens), so it must be a multiple of `seq_len`.
+**The export is verified, not trusted.** Beside the SMF the import writes `<model>.smf.export.json`: the file's ContentHash64, the section's hash, and the parity checks run. The compiler holds both hashes to the model it loaded and records the report in the plan (`identity.export_report_hash` in `--report`). A model with a tokenizer section is **refused without its report**, and a report describing other bytes is refused wherever it is found: keep the two files together. The runner writes `<out>.export.json` beside the committed model, so a second fine-tune compiles from it.
 
 ## Step 2: Compile the Update Plan (build host)
 
-Here's a full-featured invocation; we'll unpack it flag by flag:
+Here's a full-featured invocation:
 
 ```bash
 seeml-update-compile \
@@ -82,15 +74,141 @@ seeml-update-compile \
   --steps 1000 --report pkg/report.json --build
 ```
 
-**What to train on.** `--data-batch` (default 32) fixes the batch size — how many samples are processed together in each training step — *into the plan*; shapes are compile-time facts in SeeAI, so this isn't a runtime knob. `--loss` picks the objective, the measure of wrongness that training drives down: `xent` (softmax cross-entropy, needs class labels), `mse` (mean squared error, dense labels), `kl` (**distillation**: the model learns to imitate a teacher model's output probabilities rather than hard labels — add `--teacher teacher.smf` and use an unlabeled corpus), or `xent+kl` (both, blended by `--distill-weight`, default 0.5; `--temperature`, default 2.0, softens both distributions, and the KL term is scaled by `T²` so that `--distill-weight` means the same thing at every temperature — see [runtime.md](runtime.md) for why).
+Shapes are compile-time facts in SeeAI, so most of what a framework decides at run time is decided here and baked into the plan. Each section explains one idea, then lists its flags, defaults and the plan versions they need. The parser is strict: an unknown, repeated or inapplicable flag, a missing value or trailing garbage is an error, never a silent default.
 
-**What to adapt.** `--lora-rank` (default 8) and `--lora-alpha` (default 16) set the adapter geometry, and `--lora-scaling` what multiplies each adapter's delta: `alpha_over_r` (LoRA's own α/r, the default) or `alpha_over_sqrt_r` (rank-stabilized α/√r — measured in [benchmarks](benchmarks.md#the-best-practice-defaults-measured-s5-151-2026-11-12): better at rank 4 and 8, worse at rank 16, on SmolLM-135M). The analysis screen's `adapter scale` row states the number and the rule. With these the update lives in `r·(K+M)` parameters per adapted matmul instead of `K·M` ([compiler.md](compiler.md) does the math). `--targets substr1,substr2` restricts grafting to weights whose names match a substring; by default every eligible frozen matmul is adapted. Every substring must match at least one weight LoRA can adapt, or the compile fails and says why: a weight read any other way — above all an LM head tied to the embedding table, which the gather also reads — cannot take `W + Δ` without changing that other site, so `--targets emb` on a tied model is an error rather than a silently unmet filter. `--lora-seed` (default 42) makes the adapter initialization reproducible.
+### Inputs, outputs and diagnostics
 
-**How to optimize.** `--optimizer adamw|sgd` (default adamw), `--lr` (default 2e-3), `--weight-decay` (default 0.01), and `--clip-norm` (default 0 = off; a positive value bakes per-tensor gradient clipping instructions into the stream). The schedule — `--lr-schedule cosine|const` (default cosine), `--warmup N` (default 5 % of `--steps`; an explicit value, 0 included, is kept), `--min-lr-factor F` (default 0.1) — travels in the plan header and is evaluated per step on the device. The cosine anneals over **the steps the update actually runs** — `model_update --steps 200` on a plan compiled with `--steps 1000` reaches the floor at step 200, not never — and the compiler refuses a schedule that would misbehave silently: `--steps 0`, a warmup as long as the budget, `--warmup` or `--min-lr-factor` under `const`, and a floor of 0 (the last step would train at a learning rate of zero) unless `--allow-zero-lr` asks for it. **The defaults changed on 2026-11-13 (#151):** lr 2e-3 with cosine decay and a 5 % warmup, where they were lr 1e-3 constant — measured on SmolLM-135M at three adapter seeds and three ranks before the flip ([benchmarks](benchmarks.md#the-best-practice-defaults-measured-s5-151-2026-11-12)). Pass `--lr 1e-3 --lr-schedule const` for a plan compiled the old way. One consequence: a run shorter than the warmup is refused (`model_update --steps 10` on a plan compiled with the default 1,000-step budget, whose warmup is 50) — compile with the run's own `--steps`, or `--warmup 0`.
+| Flag | Default | Meaning |
+|---|---|---|
+| `--source model.smf`, `--out dir/` | required | the model to update; the package directory |
+| `--recipe recipe.json` | | the recipe fields as one JSON object ([below](#one-file-instead-of-forty-flags-the-recipe)) |
+| `--teacher t.smf` | | the teacher, for `--loss kl` or `xent+kl` only |
+| `--report out.json` | | the machine-readable compile report |
+| `--dump-sir out.txt` | | the final SIR, as text |
+| `--no-embed` | off | no C-array plan ([below](#what-comes-out)) |
+| `--build` | off | run `build.sh`; refused with `--no-embed` or a relaxed plan |
+| `--verbose` | off | every screen row and detail table, each pass's note |
+| `--peak-gflops G` | unstated | the target's peak: the screens predict a step's time |
+| `--gpu-peak-gflops G` | unstated | the target GPU's peak, which a Metal run measures against |
+| `--version`, `--help` / `-h` | | print, exit 0 |
 
-**How big.** `--quantize-base` stores eligible frozen weights as int8 in the plan (4× smaller, dequantization fused into the GEMM for free); `--bf16-base` stores them as bfloat16 instead (2× smaller, float32's exponent range with 8 bits of mantissa, widened exactly inside the GEMM — the gentler choice for outlier-heavy weights; the two flags are mutually exclusive). Either way, because commit patches the *original file's* floats, storage rounding never reaches the committed model — and since E12 (#95) the gate measures that committed model: a plan compiled from a model file evaluates the student's f32 weights straight from the file at run time, so the validation losses the gate compares (and the best-state choice) are the shipped model's, not the narrow copies' (`validation_scores: "shipped"` in both reports). int8 scales are per output column, which keeps outlier-heavy projections' bulk at full resolution; teacher weights stay f32. `--steps` (default 1000) is the default optimizer-step count baked into the plan (the device may override it). `--grad-accum G` (default 1, at most 65,536) compiles at the micro-batch `--data-batch` and accumulates `G` micro-batch gradients per optimizer step: the effective batch is `data-batch × G` while activation memory stays that of one micro-batch, at the cost of one gradient-sized accumulator per adapter in the persistent segment (the compile report lists `effective_batch` and `step_instructions`). The bound is the device's (#223): one optimizer step runs `G` micro-batches and a stop (Ctrl-C) is honored only between steps, so the plan's load contract refuses a count above 65,536 and the compiler refuses the flag or recipe field first — `--grad-accum (recipe field grad_accum) must be an integer in [1, 65536]`. The report also splits the arena into its segments (`persistent_bytes`, `io_bytes`, `transient_bytes`), and the transient one — the activations the backward reads, held across the whole forward, plus adjoints and the merged deltas — is about 98 % of a decoder's arena at 512 tokens. `--remat auto|off|on` (roadmap 2b, F5 #133) trades compute for that memory: the cheap forward activations (the norm outputs, `silu(gate)`, the SwiGLU product, folded elementwise chains — never a GEMM or attention output) are recomputed in the backward, right before the instruction that reads them, by the same opcode over the same operands, so the plan trains the same bits — the same loss curve, the same committed model — in a smaller arena, at the cost of those extra instructions in the train program (the eval program is untouched). `auto` (the default) recomputes only when the arena plus the plan would exceed a configured budget (`--memory-budget-mib N`; `UpdateConfig::memory_budget_bytes` from the C++ API) — never the host's physical memory, which the gate's refusal may consult but a decision that changes the plan's bytes may not; with no budget `auto` leaves the plan plain and says so; `on` forces it so the saving can be measured at any size; the report records `remat: {policy, applied, recomputed_values, bytes_saved}`.
+### What to train on
 
-**One file instead of forty flags (the recipe, S4 #150).** Everything above — batch, loss, adapter geometry, optimizer, schedule, storage, precision, attention, rematerialization, the compiled split — is a *recipe field*, and `--recipe recipe.json` supplies them as one flat JSON object:
+Training drives down a **loss**, a measure of how wrong the model is. `xent` (softmax cross-entropy) wants class labels and `mse` (mean squared error) dense targets. `kl` is **distillation**: the model learns to imitate a teacher's output probabilities instead of hard labels, so it needs `--teacher` and an unlabeled corpus; `xent+kl` blends the two. The temperature softens both distributions, and the KL term is scaled by `T²` so the blend weight means the same at every temperature ([runtime.md](runtime.md)).
+
+With a tokenizer section in the model, `--data` hands the compiler the **training data itself**. A `.txt` is one document, sanitized (invalid UTF-8, control characters other than tab / newline / CR, and bidi controls removed and counted; nothing normalized), so a clean file in which no window repeats gives the ids `--text-corpus` writes. A `.jsonl` is one `{"text": ...}` per line, empty and duplicated documents dropped, joined by the **document separator**: the model's EOS, or `<|endoftext|>` when the EOS is the ChatML turn end `<|im_end|>`. A `.sds` is pre-tokenized and used as is. Raw text becomes `<out>/corpus.sds` beside `<out>/corpus_manifest.json` (what was dropped and why), byte-identical windows dropped (`dropped_duplicate_windows`; near-duplicates are not detected). The plan is then **pinned**: the device refuses any other corpus. The compile also refuses token ids past the narrowest table they index — the student's embedding table, the teacher's, or the head's classes.
+
+**The validation set is compiled.** `--val-frac` beside `--data` draws the held-out records at compile time, by a seeded shuffle of the deduplicated records, and writes the seed, the fraction and a hash of the indices into the plan. The device recomputes the split and refuses a corpus that does not yield it, so the gate scores the set the compile chose. For a given `.sds`, the frontend's `held-out twins` row (`data.held_out_twins`) counts held-out records with a twin in training.
+
+**Instruction data.** A `.jsonl` line may be `{"prompt": ..., "response": ...}`, rendered through the ChatML template (`<|im_start|>user\n…<|im_end|>\n<|im_start|>assistant\n`, the response, `<|im_end|>\n`; the section must name both markers as special tokens) with the response's positions as the loss targets. A record whose response has no ids of its own is dropped (`dropped_degenerate`), as is a window with no target. The plan then carries the **masked cross-entropy**: the mean over targets alone, zero gradient at the prompt; plan and corpus must agree on the mask.
+
+**The segment mask.** A packed window can hold several documents; with the mask, no position attends to another document, in training and evaluation, on both backends and attention families. `auto` masks when some window of the `--data` corpus holds a separator before its last input position, and otherwise compiles the unmasked plan, saying why; with no `--data` it never masks. The decision is the compile's alone: the corpus the device later feeds cannot change it, and a `.sds` packed elsewhere with the turn end as joiner holds no separator, so it is never split falsely. A model whose EOS is `<|im_end|>` with no `<|endoftext|>` in its vocabulary is never masked — a turn end and a document end are one id there, and masking would hide each response from its prompt — so `on` is refused. The analysis screen's `segment mask` row gives the decision; [benchmarks.md](benchmarks.md) the measurement behind the default.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--data-batch N` | 32 | rows per compiled batch (tokens, for a token model) |
+| `--loss xent\|mse\|kl\|xent+kl` | `xent` | the objective |
+| `--distill-weight W` | 0.5 | the KL term's weight in [0, 1]; `xent+kl` only |
+| `--temperature T` | 2.0 | in [1e-3, 1e3]; `kl` or `xent+kl` only |
+| `--data corpus.txt\|.jsonl\|.sds` | any corpus of the plan's geometry | the training data, pinned (plan v22) |
+| `--val-frac F` | none | the compiled held-out fraction in (0, 1); needs `--data` |
+| `--split-seed S` | 0 | the split's seed; needs `--val-frac` |
+| `--masked-loss` | off | the masked objective, for a masked corpus fed later; implied by a masked `--data` |
+| `--segment-mask auto\|off\|on` | `auto` | the segment mask (plan v25; v26 under tiled attention); `on` refuses a model with no EOS |
+
+### What to adapt
+
+LoRA trains a small correction beside each frozen weight instead of the weight itself: `r·(K+M)` parameters per adapted matmul instead of `K·M` ([compiler.md](compiler.md) does the math). The **rank** `r` sets its capacity, and `α` with the scaling rule sets what multiplies each delta: LoRA's own `α/r`, or the rank-stabilized `α/√r` ([benchmarks.md](benchmarks.md) compares them). The analysis screen's `adapter scale` row states the number and the rule.
+
+Every eligible frozen matmul is adapted unless `--targets` narrows the set by substring. Each substring must match a weight LoRA can adapt, or the compile fails and says why. A weight read any other way — above all an LM head tied to the embedding table — cannot take `W + Δ` without changing that other site, so `--targets emb` on a tied model is an error, not a silently unmet filter.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--lora-rank R` | 8 | the adapter rank, in [1, 4096] |
+| `--lora-alpha A` | 16 | the scale's numerator, in (0, 1e6] |
+| `--lora-scaling alpha_over_r\|alpha_over_sqrt_r` | `alpha_over_r` | `α/r` or `α/√r` |
+| `--lora-seed S` | 42 | seed of the adapters' initial values |
+| `--targets substr,...` | every eligible weight | adapt only weights whose names contain a substring |
+
+### How to optimize
+
+The **optimizer** turns gradients into steps, the **learning rate** sets their size, **weight decay** pulls parameters toward zero, and **clipping** caps a gradient's norm so one bad batch cannot throw the run. The **schedule** varies the rate: cosine warms up linearly, then glides to a floor ([runtime.md](runtime.md)), over **the steps the run actually trains** — `model_update --steps 200` on a plan compiled with `--steps 1000` reaches the floor at step 200. A floor of 0 needs `--allow-zero-lr`. The defaults were measured on SmolLM-135M ([benchmarks.md](benchmarks.md)); `--lr 1e-3 --lr-schedule const` compiles the older recipe. A run that does not outlast the warmup is refused (`model_update --steps 10` on the default 1,000-step plan, whose warmup is 50): compile with the run's own `--steps`, or `--warmup 0`.
+
+**Gradient accumulation** trades time for memory: the plan sums `G` micro-batch gradients per optimizer step, so the effective batch is `data-batch × G` while activation memory stays one micro-batch's; a stop is honored only between optimizer steps, so `G` is bounded. **8-bit moments** keep AdamW's moments block-wise in 8 bits (3.94× fewer bytes), rounded without bias by a dither hashed from the step and the element, so runs stay bit-identical across thread counts and checkpoints ([formats.md](formats.md)). That changes the arithmetic, so it is never a default, and on a LoRA plan the saving is small.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--optimizer adamw\|sgd` | `adamw` | the update rule (β₁ 0.9, β₂ 0.999, ε 1e-8) |
+| `--lr LR` | 2e-3 | the peak learning rate, in (0, 10] |
+| `--weight-decay WD` | 0.01 | decoupled weight decay, in [0, 10] |
+| `--clip-norm C` | 0 (off) | the gradient-norm clip threshold |
+| `--clip-mode per_tensor\|global` | `per_tensor` | each tensor's norm, or one norm over all (`global`: plan v24, needs `--clip-norm` > 0) |
+| `--moments f32\|int8` | `f32` | AdamW's moment storage (`int8`: plan v27, `adamw` only; the `8-bit moments` and `step-0 moments` rows and the ledger's `quantized` line show it) |
+| `--lr-schedule cosine\|const` | `cosine` | the learning-rate schedule |
+| `--warmup N` | 5 % of `--steps` | warmup steps, shorter than `--steps`; cosine only |
+| `--min-lr-factor F` | 0.1 | the cosine floor, a fraction of `--lr`; cosine only |
+| `--allow-zero-lr` | off | admit a floor of exactly 0 |
+| `--steps N` | 1000 | the step budget baked into the plan, in [1, 2⁴⁰] (the device may override it) |
+| `--grad-accum G` | 1 | micro-batches per optimizer step, in [1, 65536] (plan v9) |
+
+### How big
+
+A training step holds the frozen weights, the adapters with their optimizer state, and the **activations** the backward pass reads, held across the whole forward — the bulk of a decoder's arena. Beyond gradient accumulation there are three levers.
+
+*Narrow the weights.* `--quantize-base` stores eligible frozen weights as int8 (4× smaller, one scale per output column); `--bf16-base` as bfloat16 (2× smaller, float32's exponent range — gentler on outlier-heavy weights). Both are widened to f32 inside the GEMM; teacher weights stay f32. The commit patches the *original file's* floats, so storage rounding never reaches the committed model, and by default the gate scores that model too. `--adapter-only` goes further: the plan carries no frozen weights and reads them from the model file it is bound to by hash.
+
+*Recompute instead of keeping.* **Rematerialization** recomputes cheap forward values — norm outputs, `silu(gate)`, the SwiGLU product, folded elementwise chains, never a GEMM or attention output — in the backward: the same bits in a smaller arena, for a longer train program.
+
+*Tile the attention.* The cached family keeps a `[B·H·S, S]` probability cache from forward to backward; the tiled family keeps four floats per query row and recomputes the rest, at a compute cost ([benchmarks.md](benchmarks.md)), with identical bits.
+
+The `auto` decisions never consult the compiling host's memory, so identical inputs give identical plans on every host. Without `--memory-budget-mib`, `auto` rematerialization stays off, and `auto` attention tiles only when every layer's caches, the teacher's included, exceed the cache budget. The memory gate still refuses a compile the host cannot run, and says when `--attention tiled` would fit. The report records each decision: `remat: {policy, applied, recomputed_values, bytes_saved}`, `effective_batch`, `step_instructions`, `validation_scores`, and the arena's `persistent_bytes`, `io_bytes` and `transient_bytes`.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--quantize-base` | off | int8 frozen weights; exclusive with `--bf16-base` |
+| `--bf16-base` | off | bfloat16 frozen weights |
+| `--validation-scores shipped\|plan` | `shipped` for a narrow base from a file | what a narrow-base eval program reads (plan v17): the shipped f32 file, or the plan's copies (for a device that cannot hold both). An f32-base plan reports `plan`: the same weights |
+| `--adapter-only` | off | frozen weights read from the model file by every program (plan v21); needs an f32 base, exact arithmetic, a model from a file, no teacher, and not `--validation-scores plan` |
+| `--remat auto\|off\|on` | `auto` | rematerialize: `auto` when arena + plan would exceed the budget, `on` always |
+| `--attention auto\|cached\|tiled` | `auto` | the attention family (tiled: plan v15) |
+| `--attention-cache-budget-mib N` | 256 | the cache budget `auto` tiles above; `--attention auto` only |
+| `--memory-budget-mib N` | none (the gate uses this host's memory) | the budget plan-changing decisions weigh (`UpdateConfig::memory_budget_bytes` in C++) |
+
+### How precise
+
+By default every kernel is exact, and each backend reproduces its own bits. `--precision certified-bf16` (plan v18) is a *permission*: it marks the frozen-weight GEMMs of training as *relaxed*, so a backend may run them on a faster kernel that rounds the activation to bfloat16 once at the GEMM input — the Metal tensor-op family, or on an Apple host's CPU Accelerate's SGEMM for an f32 or int8 weight (`SEEML_NO_ACCELERATE=1` at build time keeps the portable kernels, as a bf16 base always does). A tiled-attention plan relaxes its training attention too (plan v20, Metal only). Adapter GEMMs, norms, losses and the optimizer stay exact, and the eval program scores in exact arithmetic.
+
+A relaxed kernel is bitwise run-to-run on its device, but its bits are not the reference's. So: *no certificate, no relaxed plan*. `tool/certify_numerics.py certify pkg/ --corpus corpus.sds [--source model.smf]` trains the plan both ways on its own operands and grants or refuses against tolerances it records (by default 2⁻⁷ for the relaxed GEMM, 1e-5 for tiled attention, 1e-3 for the loss, which a toy run loosens with `--max-loss-deviation`; ceilings in [tool/README.md](../tool/README.md)). `tool/pack_update.py` re-derives the verdict from the evidence and refuses to package without a grant. The compiler refuses `--build` for a relaxed plan, and the emitted `build.sh` will not compile without `numerics_certificate.attest`, the line `certify` and the packer write beside a granted certificate — the plan's SHA-256, its seal and the certificate file's SHA-256, recomputed and compared whole (ship both files if the package builds on the device). The build compiles the certified seal into `model_update`, which refuses any other relaxed plan at load (exit 1), so a recompile needs a new certificate. Neither file is keyed: they guard against accident, not forgery ([formats.md](formats.md)).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--precision f32\|certified-bf16` | `f32` | the frozen-weight products' arithmetic; the report's `precision`, `relaxed_gemms` and `relaxed_attention` count it, and `seeml-seeu-dump` shows `relaxed` |
+
+### How it's optimized
+
+Fusion passes remove memory traffic without changing a bit: a fused instruction applies the same per-element expressions as the ones it replaces. Each has a switch that turns it off for a bit-for-bit comparison — useful when diffing `seeml-seeu-dump` output across compiler versions or isolating a kernel. The LoRA scale costs no instruction: it is the rank-r GEMMs' own alpha (plan v19). `--report` lists every pass under `"passes"`, with its op count and wall time.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--no-fuse-epilogue` | fused | frozen `X@W → +bias → activation` chains (only those no backward reads are fused) as separate instructions |
+| `--no-fuse-elementwise` | fused | elementwise chains apart, not one `kFusedMap` (plan v13) |
+| `--no-fuse-addend` | fused | each LoRA site's activation-sized sums as separate adds (plan v14) |
+| `--no-rope-table` | table | RoPE angles recomputed in every rotation (plan v12) |
+| `--no-fuse-clip` | fused | a standalone clip, not folded into the optimizer step, which refuses a non-finite gradient norm (plan v12) |
+
+### How fast
+
+The CPU GEMM's tile geometry is a throughput knob only, never a bit, and it travels in the plan (v11). By default it is the runtime's own; `tool/autotune.py` measures a host into a table keyed on its identity. A table with no entry for the host is a note and the defaults; one that does not parse, or names tiles the kernels reject, is an error — unless `--gemm-tiles` is given, which wins and leaves the table unread.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--kernel-policy table.json` | the runtime's tiles | look this host up in the tuner's table |
+| `--target-host KEY` | this host | look up another host; needs `--kernel-policy` |
+| `--gemm-tiles K,N` | | the tiles outright (K a multiple of 4) |
+
+### One file instead of forty flags: the recipe
+
+Every flag that configures the fine-tune — not the paths, diagnostics, pass switches or kernel policy — is a *recipe field*, and `--recipe recipe.json` supplies them as one flat JSON object:
 
 ```json
 {"loss": "xent", "lora_rank": 8, "lora_alpha": 16, "targets": ["wq", "wv"],
@@ -98,114 +216,71 @@ seeml-update-compile \
  "quantize_base": true, "clip_norm": 1.0}
 ```
 
-A flag overrides the field it names (the field is the flag without its dashes, `--lora-rank` ↔ `lora_rank`); a boolean flag has a `--no-` form, so `--no-quantize-base` clears what a recipe file set (both forms at once is refused); and a recipe file compiles the same plan, byte for byte, as the flags that say the same thing. Every value is parsed completely and held to a published bound, and the fields are held to each other, with a refusal that names the flag, the field and the bound — `--lora-rank (recipe field lora_rank) must be an integer in [1, 4096], got '5000'`; a `--temperature` without a distillation loss; a `--warmup` not shorter than `--steps`; `--targets` naming nothing. Nothing is silently ignored. The resolved recipe (every field, defaults included) hashes to `recipe_hash` in `--report`, and the schema — every field's kind and bound — is the `recipe` block of `tool/seeml/abi.json`. The generated runner holds its own flags to the plan the same way: `--steps` inside the compiled warmup, `--checkpoint-every` without `--checkpoint` and `--eval-every` without a validation split are refused (exit 2).
+A field is its flag without the dashes (`--lora-rank` ↔ `lora_rank`), and a flag overrides the field it names. A boolean flag has a `--no-` form, so `--no-quantize-base` clears what a file set; both at once is refused. A recipe file compiles the same plan, byte for byte, as the flags that say the same thing. Every value is held to a published bound and the fields to each other, and a refusal names the flag, the field and the bound: `--lora-rank (recipe field lora_rank) must be an integer in [1, 4096], got '5000'`. The resolved recipe, defaults included, hashes to `recipe_hash` in `--report`; the schema is the `recipe` block of `tool/seeml/abi.json`.
 
-**How precise.** `--precision f32` (the default) is the reference: every kernel exact, every backend's bits its own. `--precision certified-bf16` (plan v18) marks the frozen-weight GEMMs of the train and step programs — the forward and dX products through the base (and teacher) weights, in f32, int8 or bf16 storage — as *relaxed*: a permission for the backend to run them on a certified relaxed kernel. On Metal that is the tensor-op family (the M5's neural accelerators): the f32 activations are rounded to bfloat16 once at the GEMM input and multiplied against the exact stored weight into f32 accumulators, 2–2.5× the exact kernels' rate. On the CPU, a relaxed plan's frozen-weight GEMMs run on Accelerate's SGEMM (the AMX / SME matrix units) when the package is built on an Apple host (`SEEML_NO_ACCELERATE=1` keeps the portable kernels): an f32 weight directly, an int8 weight widened panel by panel into a 4 MiB f32 buffer with its scales applied as it widens (F4 #132); a bf16 base stays on the portable widening kernels. A plan that runs the tiled attention family relaxes its training attention too (plan v20, F3 #131): on Metal, at head widths up to 64, each block's products run on `simdgroup_matrix` tiles — the same expressions and stats row, the f32 sums in another order. The adapter GEMMs, the cached attention family, norms, losses and the optimizer are exact everywhere, the eval program scores what ships in exact arithmetic, and a relaxed kernel is still bitwise run-to-run on its device — but its bits are not the reference's, so *no certificate, no relaxed plan*: `tool/pack_update.py` refuses to package the plan until `tool/certify_numerics.py certify pkg/ --corpus corpus.sds [--source model.smf]` has priced its relaxed sites on the plan's own operands and granted. The certificate states the plan's own contract (F2 #130): it enforces exactly the sites the plan relaxes — `gemm.relaxed` (the bf16 rounding is 2⁻⁹ relative per element; default tolerance 2⁻⁷) and, for a tiled plan, `attn.fwd.tiled` .. `attn.dv.tiled` (any-order f32 sums; default 1e-5) — and its free run relaxes those and nothing else, with a loss default of 1e-3, F2's own acceptance line; every other site is measured and reported as evidence only. A few steps of a toy model can move the loss past 1e-3, so a test-sized run states its own `--max-loss-deviation`, and `pack_update.py` prints a NOTE for any tolerance looser than its contract's default. Looser has a limit (F2 #206): a tolerance above its ceiling — site 1e-4, relaxed GEMM 2⁻⁷, loss 1e-2, the loosest any certificate in `docs/ledger/` was issued under — or a free run under 2 steps is not a certificate: `certify` refuses it before measuring, and `verify` and `pack_update.py` refuse a document that claims it. Every build path holds that line: the compiler refuses `--build` for a relaxed plan outright, and the emitted `build.sh` checks, before its first compile line, the attestation `certify` (and `pack_update.py`, after its full check) writes beside a granted certificate — `numerics_certificate.attest`, one line naming the SHA-256 of the plan, the plan's seal and the SHA-256 of the certificate file, which the script recomputes and compares whole, so a package whose certificate was refused, was edited after it was attested, or is for other plan bytes does not build by accident (`pack_update.py` re-derives the verdict from the certificate's recorded evidence before it attests; neither file is keyed, so this is not a defence against someone who writes both by hand — [formats.md](formats.md)); ship both files with the package if it is built on the device. And the device holds it too: the build compiles the certified plan's seal into `model_update`, which then refuses any other relaxed plan at load — an exact package given a relaxed plan by `--plan` (or swapped beside a disk-mode binary) exits 1 naming the missing certificate; a recompile changes the seal, so re-certify and rebuild. The certificate is checked at build, never on the device; what that does and does not defend against is in [formats.md](formats.md). The compile report carries `precision`, `relaxed_gemms` and `relaxed_attention`; `seeml-seeu-dump` shows the bit as `relaxed`.
+### What comes out
 
-**How it's optimized.** By default the compiler fuses each frozen `X@W → +bias → activation` chain into a single matmul instruction with a fused write-back epilogue, so an MLP layer's three arena round-trips become one. Fusion is bitwise-neutral by construction: it only matches chains no backward instruction reads (the frozen teacher subgraph, the bias step of unadapted layers), and the runtime applies the epilogue with the same per-element expressions as the standalone kernels. `--report out.json` carries, beside the plan's geometry, a `"passes"` array — every compiler pass and driver phase with its op count and wall time — and `--dump-sir out.txt` writes the final SIR (debug output; nothing is rendered unless asked). `--no-fuse-epilogue` disables the pass — the plan gets more instructions and more transient arena, never different bits; useful when diffing `seeml-seeu-dump` output across compiler versions or isolating a kernel while debugging. Same-shape elementwise chains whose intermediates have a single reader fold into one `kFusedMap` instruction (plan v13; `--no-fuse-elementwise`); the LoRA scale `α/r` itself is no longer an instruction at all but the rank-r GEMMs' own alpha (plan v19). Two more passes of the same kind ship on by default (plan v12), each with its switch for bit-for-bit comparison: the RoPE angles are hoisted into one device-built table per sequence geometry instead of being recomputed by every rotation (`--no-rope-table`), and `--clip-norm` is folded into the optimizer step, which removes a full read+write pass over every gradient and refuses to step a tensor whose gradient norm is not finite (`--no-fuse-clip` restores the standalone clip instruction). At every LoRA site the two activation-sized sums — `C + (α/r·t)@B` forward, `dC@Wᵀ + dt@Aᵀ` backward — are written by the rank-r GEMM itself rather than by a separate add over the whole tensor (plan v14; bit-identical, `--no-fuse-addend` restores the separate instructions).
+The emitted `pkg/` is **self-contained**: the plan (`update_plan.seeu`), the same plan embedded as a C array, a generated driver `main`, the vendored runtime sources and a `build.sh`. On any machine, `sh pkg/build.sh` builds the `model_update` binary with nothing but a C++23 compiler; set `CXX` to cross-compile. Archive the `--report` with each release.
 
-**How fast (the kernel policy).** The CPU GEMM tile geometry — a throughput knob only, never a bit — travels *in the plan* (header v11), decided here. By default it is the runtime's own defaults. `--kernel-policy table.json` consults the table `tool/autotune.py` measured on this host (keyed on the host's identity; the compile note prints the key, and a table with no entry for it is a note and the defaults), `--target-host KEY` looks another host up when cross-compiling, and `--gemm-tiles K,N` sets the geometry outright (K a multiple of 4). Nothing is read when no table is given, so compile time is unchanged; a table that does not parse or names a geometry the kernels reject is a hard error. See [benchmarks.md](benchmarks.md) for tuning a host.
-
-**What comes out.** The emitted `pkg/` is **self-contained**: the plan (`update_plan.seeu`), the same plan embedded as a C array (in the default mode — the two paragraphs below are the other two), a generated driver `main`, the vendored runtime sources, and a `build.sh`. `--build` runs that script immediately; on any machine, `sh pkg/build.sh` builds the `model_update` binary with nothing but a C++23 compiler — set `CXX` to cross-compile for the device. `--report pkg/report.json` writes a machine-readable summary (arena bytes and their persistent / io / transient split — the transient segment is the activations, adjoints and deltas, the part that scales with batch and model (F5 #133) —, instruction counts, per-adapter shapes and scales, the kernel policy — source, host key, tiles — and which embedded TU the package carries) worth archiving with each release.
-
-**Big plans: embed with `.incbin` instead.** The C-array embedding renders every plan byte as ~4 characters of C++ that the host compiler must parse at `-O2` — fine at kilobytes, but a 135M-parameter plan becomes a ~950 MB translation unit and a 16-minute `--build`. For anything past a few tens of megabytes, pass `--no-embed` (no C array is written; `--build` is refused, since there is nothing yet to link) and let the build-host packer embed the plan as an assembly stub that splices the `.seeu` in verbatim:
+**Big plans: embed with `.incbin` instead.** The C array costs about 4 characters of C++ per plan byte — fine at kilobytes, but a 135M-parameter plan becomes a ~950 MB translation unit and a 16-minute `--build`. Past a few tens of megabytes, pass `--no-embed` and let the packer splice the `.seeu` in through an assembly stub:
 
 ```bash
 seeml-update-compile --source model.smf --out pkg/ ... --no-embed
 python3 tool/pack_update.py pkg/ --build          # writes update_plan_embedded.S, runs build.sh
 ```
 
-The packer is standard-library Python on the build host only; the package it leaves behind is the same dependency-free C++ (the stub needs only the preprocessor and assembler every C++ toolchain carries), the `.seeu` is untouched, and the binary trains the very same bits as the C-array build — CI asserts all three on every change. The embedded plan is page-aligned (`--page-align`, default 16 KiB) and, on Apple, placed in writable data — exactly what the Metal backend's zero-copy residency wants: a packed package trains from the plan's own pages, a heap-loaded plan is copied once. `build.sh` prefers the stub whenever one is present, so `pack_update.py` also upgrades an unmodified package emitted before `--no-embed` existed (it rewrites the one compile line and drops the old C array); a hand-edited `build.sh` is refused rather than guessed at.
+The package stays dependency-free C++, the `.seeu` untouched, the bits the same. The embedded plan is page-aligned (`--page-align`, default 16 KiB) and, on Apple, writable, so the Metal backend uses its pages without a copy. A hand-edited `build.sh` is refused rather than guessed at.
 
-**Very big plans: the plan stays beside the binary.** An embedded plan is the binary's size, and on macOS arm64 that stops working near 1.8 GB: the default linker segfaults on a 1.85 GB plan (f32 SmolLM2-360M), and a 2.72 GB plan (f32 Qwen2.5-0.5B) links only with `-ld_classic` and then cannot be loaded — the image runs past the address where dyld maps the shared cache, and arm64 executables are position-independent, so no base address fixes it (#158). So the packer has a second mode, chosen by size: from **1 GiB** (`pack_update.EMBED_LIMIT`, a margin under the first failure) it writes no stub at all and says so; `build.sh` compiles a two-line translation unit that defines an *empty* plan; and `model_update` maps `update_plan.seeu` **beside itself** at start-up (located through the OS relative to the executable, never the working directory) — a private, page-aligned, copy-on-write mapping the page cache serves, which is byte-for-byte the memory the stub provides, so the Metal backend's zero-copy residency and the one-arena-allocation doctrine are unchanged. The disk plan is validated exactly as an embedded one — magic, version gate, the seal (`plan_hash`), the source-model hash, both contracts — so a swapped or corrupt file is refused before anything runs; a missing file is exit 1 with the mode and both remedies named. `--plan FILE` on `model_update` names the plan elsewhere (and overrides an embedded one). Ship the two files together; `pack_update.py --no-embed` forces this mode at any size (what CI does on the demo package), `--embed` forces the stub at any size with a warning above the limit, and the pack report (schema 2) records `mode`, `mode_forced` and `embed_limit`. Measured on the f32 Qwen2.5-0.5B plan (2,724,184,064 bytes, Apple M5): the disk-mode package builds in 11 s, loads, validates and source-binds the plan in 5.1 s (`lifecycle.load_s`), and trains and commits on the CPU (two steps: 4.22 GB maximum resident, against a 4.51 GB arena and the 2.72 GB plan) — the row the Real Analysis Delta study could not run. On Metal the mapped plan is page-aligned and writable like the `.incbin` embedding, so the backend wraps its frozen weights zero-copy as before (verified: a disk-loaded SmolLM-135M package reports `rodata zero-copy` and commits the same bytes as the embedded one after 20 steps on Metal and on the CPU).
+**Very big plans: the plan stays beside the binary.** On macOS arm64 an embedded plan stops working near 1.8 GB: the linker fails, or the image runs past where dyld maps the shared cache. So from **1 GiB** (`pack_update.EMBED_LIMIT`) the packer writes no stub, and `model_update` maps `update_plan.seeu` **beside itself** — found through the OS, never the working directory — copy-on-write, validated exactly as an embedded plan; a missing file is exit 1. Ship the two files together. The f32 Qwen2.5-0.5B plan (2,724,184,064 bytes) packs this way, builds in 11 s and trains and commits on the CPU. `pack_update.py --no-embed` forces this mode, `--embed` forces the stub, and the pack report (schema 2) records `mode`, `mode_forced` and `embed_limit`.
 
-**What it prints.** Four statistics screens, described in [What the Compiler Tells You](#what-the-compiler-tells-you) below; `--verbose` adds the detail, `--peak-gflops G` a predicted step time, `--gpu-peak-gflops G` the same step predicted on the target's GPU (a Metal run then measures against that figure). The frontend screen states the identity manifest — model, tokenizer and resolved-recipe hashes, the exporter's report; the analysis screen the forward / backward / optimizer work (GEMM + attention FLOPs of the plan's own eval, train − eval and step programs — the runtime screen's and `seeml-bench`'s unit), the activations saved for the backward, what each fusion stopped writing, and the **reduction-order ledger**: one line per pass saying whether its output is bit-identical to its input, with `precision` the one entry that reorders arithmetic and its instruction count the plan's relaxed instructions; the backend screen the io segment, the five largest arena tensors and the GEMM census by shape. The manifest and the ledger are also *in the plan* (v23 metadata section, [formats](formats.md)), proven by the loader before a step runs.
-
-Compilation is also your first line of defense: infeasible memory footprints, shape mismatches, a loss that can't see any trainable parameter — all fail *here*, on the build host, with a one-line `"<unit>: <message>"` diagnostic.
-
-Curious what was actually generated? Disassemble any plan:
+Curious what was generated? Disassemble any plan:
 
 ```bash
 seeml-seeu-dump pkg/update_plan.seeu            # header, integrity check, emit table
-seeml-seeu-dump pkg/update_plan.seeu --instrs   # all three instruction streams
+seeml-seeu-dump pkg/update_plan.seeu --instrs   # every program's instruction stream
 ```
 
-Reading a training loop as thirty-ish opcodes of straight-line code is a genuinely instructive way to see what the compiler did — and a good sanity check that, say, your clip instructions exist.
+Reading a training loop as straight-line opcodes shows what the compiler did — and whether, say, your clip instructions exist.
 
-**Exit codes of the build-host tools.** `seeml-update-compile`, `seeml-seeu-dump`, `seeml-plan-probe`, `seeml-tokenize`, `seeml-abi` and `seeml-bench` share one table, so a script can tell a wrong invocation from a wrong input (`test/tool/cli_exit_codes_test.py` pins it for all six):
+### Exit codes of the build-host tools
+
+Compilation is your first line of defense: an infeasible memory footprint, a shape mismatch, a loss that cannot see any trainable parameter all fail *here*, with a one-line `"<unit>: <message>"` diagnostic. `seeml-update-compile`, `seeml-seeu-dump`, `seeml-plan-probe`, `seeml-tokenize`, `seeml-abi` and `seeml-bench` share one table, so a script can tell a wrong invocation from a wrong input (`test/tool/cli_exit_codes_test.py` pins it):
 
 | Code | Meaning |
 |---|---|
-| `0` | the work was done (for `seeml-seeu-dump`: the plan was printed *and* its seal verifies) |
-| `1` | the work failed: an input file that cannot be read or is not what it claims to be (a model, a recipe file, a kernel-policy table, a plan), a compile refusal, a failed write or build |
-| `2` | a bad command line, refused before any model or plan is read: an unknown flag or stray argument, a flag without its value, a value that does not parse or is outside its bound, flags that contradict each other |
+| `0` | the work was done (for `seeml-seeu-dump`: printed *and* the seal verifies) |
+| `1` | the work failed: an unreadable or malformed input (model, recipe file, kernel-policy table, plan), a compile refusal, a failed write or build |
+| `2` | a bad command line, refused before any model or plan is read: an unknown or repeated flag, a stray argument, a missing or out-of-bounds value, contradictory flags |
 
-For `seeml-update-compile` a recipe field outside its bound is `2` whether a flag or the `--recipe` file set it (one function holds both to the bound); a recipe file that cannot be opened or parsed is `1`. Its `--help` / `-h` prints the usage and exits `0` from any place on the line that is not another flag's value: `--out -h` is `--out` without a value (`2`), as it is for the generated runner. One gap: `seeml-bench` is right about its command line but still exits `2`, not `1`, when a run itself fails (a fixture that does not compile, a report it cannot write). The generated `model_update` has its own, longer table — see Step 3.
+A recipe field out of bounds is `2` whether a flag or the file set it. Two contradictions surface only after the model is read, as `1`: `--min-lr-factor 0` without `--allow-zero-lr`, and a distillation loss without `--teacher`. `--help` exits `0` from any slot that is not another flag's value; `--out -h` is `--out` without a value (`2`). `seeml-bench` exits `2`, not `1`, when a run itself fails, except an unwritable `--attention-sweep` output (`1`).
 
 ## What the Compiler Tells You
 
-Every compile prints four screens — what the frontend read, what the analysis passes did, the plan the backend emitted, and the runtime as planned — and nothing else unless you ask. Each line is a number, its unit, and the clause it comes from. `--report report.json` carries the same rows by key under `"screens"`, and `build/seeml-abi` publishes their schema (each row's key, kind, unit and flags), so a tool reading a report can check what it reads. `--verbose` adds the verbose rows (the step-0 footprint's four parts, alpha, gradients, the arena's segments, each phase's time), a table of every pass with the ops after it, a table of every adapter site, and each pass's own note. `--peak-gflops G` states the target's peak and turns the work per step into a predicted step time; the compiler never guesses a peak.
-
-SmolLM-135M, compiled with the nightly's flags (`--data-batch 512 --lora-rank 8 --lora-alpha 16 --quantize-base --steps 300`) and a stated target of `--peak-gflops 1000`:
+Every compile prints four screens — what the frontend read, what the analysis passes did, the plan the backend emitted, and the runtime as planned — and nothing else unless you ask. Each line is a number, its unit, and the clause it comes from; `--report` carries the same rows under `"screens"`, and `build/seeml-abi` publishes their schema. `--verbose` adds rows, tables of every pass and adapter site, the reduction-order ledger, the largest arena tensors and the GEMM census; `--data` adds the corpus rows (records, tokens, loss targets, epochs covered, the labels' entropy). SmolLM-135M, `--data-batch 512 --lora-rank 8 --lora-alpha 16 --quantize-base --steps 300 --lr 1e-4 --lr-schedule const`, on an Apple M5:
 
 ```
 frontend — the model the compiler read
-  operators                483 ops                       operators in the SMF model file
-  tensors                  274                           tensors the file declares, the input included
-  frozen weights           273                           the file's constant tensors
-  weight payload           704,390,400 B (671.8 MiB)     those tensors' bytes in the file
   parameters               176,097,600                   weight elements: the payload ÷ 4 B (f32)
-  input                    token ids, 128 per sequence   token ids per sequence, or features per row
-  vocabulary               49,152 tokens                 rows of the embedding table
   adapted weights          211                           frozen weights LoRA will adapt: read only as a MatMul's weight
-  frozen weights live      in the plan                   in the plan, or mapped from the model file (adapter-only)
   step-0 bound             1,600,448,832 B (1.5 GiB)     the accountant's lower bound the early gate proved fits
   bound ÷ exact            0.8533                        the step-0 bound ÷ arena + plan: the accountant's honesty, ≤ 1
-  memory budget            17,179,869,184 B (16.0 GiB)   the configured budget, else this host's memory
 analysis — what the passes did
-  passes                   19                            passes and driver phases run, each timed
-  ops in                   757 ops                       the forward SIR the frontend built
-  ops out                  4,426 ops                     the training SIR after every pass, as lowered
   adapters                 211                           LoRA adapters grafted, one per targeted matmul weight
-  rank                     8                             r, each adapter's inner width
-  adapter scale            2 = alpha / r                 what each adapter's delta is multiplied by, and the rule that set it
-  trainable                3,024,384                     the sum of r·(k + m) over the adapters
   trainable share          1.717 %                       trainable ÷ the model's parameters
-  epilogue fusions         0                             bias and activation chains folded into a GEMM
-  addend fusions           419                           GEMMs folded into the add that reads them
-  chain fusions            0                             elementwise chains folded into one kernel
-  dead ops removed         419 ops                       ops nothing reads, swept before lowering
-  attention                cached, 30 op(s)              cached probabilities, or the tiled family's stats rows
-  rematerialization        off: auto, no memory budget   forward values the backward recomputes instead of keeping
   narrow weights           211 int8                      frozen weights stored int8 or bf16 in rodata
 backend — the plan it emitted
-  train program            2,887 instructions            one micro-batch: forward, backward, optimizer
-  eval program             907 instructions              the forward and the loss, for validation
-  merge program            422 instructions              each adapter's delta, s·A·B at its adapter scale s
   arena                    1,576,898,688 B (1.5 GiB)     the one allocation the device makes
   rodata                   262,048,512 B (249.9 MiB)     frozen weights packed into the plan
-  plan file                298,631,168 B (284.8 MiB)     the sealed .seeu
   arena + plan             1,875,529,856 B (1.7 GiB)     what the device holds: the arena and the mapped plan
-  GEMM work                310,851,403,776 FLOP          per step: 2·M·N·K over the train GEMMs, times G
-  attention work           13,589,544,960 FLOP           per step: 4·B·H·S²·d forward + 8·B·H·S²·d backward
-  target peak              1000.0 GFLOP/s                the target's peak, as passed with --peak-gflops
-  predicted step           324.441 ms                    (GEMM + attention work) ÷ the target peak
-  kernel policy            runtime default               the CPU GEMM tiles the header carries
-  plan hash                d1a300d0f105bb6e              the plan's self-hash, which checkpoints bind to
 runtime — planned by the compiler, measured by the device
-  planned memory           1,875,529,856 B (1.7 GiB)     arena + plan: the resource contract the device checks
   work per step            324,440,948,736 FLOP          GEMM + attention work of one optimizer step
-  predicted step           324.441 ms                    the work ÷ the target peak
 ```
 
-Reading it top to bottom:
+Those are a few rows of each screen. The frontend also names the model's shape, the identity hashes (model, tokenizer, recipe, exporter report) and the memory budget; the analysis screen the passes, each fusion's count, the attention family, rematerialization, the activations saved and the work per pass; the backend each program's length, the plan file, the GEMM and attention work, the target GPU, the kernel policy and the plan hash.
 
-- **frontend.** The file holds 483 operators and 273 frozen weights — 672 MiB of f32, 176 million parameters — and its input is token ids, 128 per sequence, over a 49,152-token vocabulary; 211 of the weights are the ones LoRA will adapt (read only as a MatMul's weight), and the frozen weights live in the plan (an `--adapter-only` plan reads them from the model file instead, and says so). The step-0 bound (1.5 GiB) is the accountant's lower bound on the training footprint, proven to fit before any pass runs, and once the backend has bound every byte the ratio beside it is the accountant's honesty at this shape: the bound was 85% of what the device holds, and it is never above it. With no `--memory-budget-mib` the bound is judged against this host's memory, which is what the budget row says. `--verbose` adds every frozen tensor with its payload and value range.
-- **analysis.** LoRA grafted 211 adapters at rank 8: 3.0 million trainable parameters, 1.7% of the model. The 419 addend fusions are every LoRA site's activation-sized sums folded into the GEMM that produces them, and the 419 dead ops are the GEMMs they orphaned. Attention keeps its probabilities (the 30 layers' caches fit the cache budget at this shape); rematerialization stays off because no memory budget was given; `--quantize-base` stored the 211 matmul weights as int8, which is why rodata is 250 MiB rather than the file's 672.
-- **backend.** One micro-batch is 2,887 instructions; validation runs 907, the merge 422. The arena is the one allocation the device makes; arena + plan, 1.7 GiB, is what the device holds. A step is 311 GFLOP of GEMMs and 14 GFLOP of attention (model FLOPs: causal masking not discounted, recomputation not counted); at the stated 1000 GFLOP/s that predicts 324 ms. The plan hash is what checkpoints bind to.
-- **runtime.** What the device must hold and do, as planned. The device prints the same screen with what it measured beside it (Step 3).
+Three rows reward a second look. **bound ÷ exact** is the accountant's honesty: the step-0 bound, proven to fit before any pass ran, was 85 % of what the device turned out to hold, and it is never above it (it counts only frozen weights some operator reads). **rodata** is 250 MiB against the file's 672 MiB because `--quantize-base` stored the adapted weights as int8. The **work** rows are model FLOPs (causal masking not discounted), the unit the runtime screen and `seeml-bench` share; `--peak-gflops 1000` would add a `target peak` row and a predicted step of 324.441 ms. The compiler never guesses a peak.
 
-The default output stays near 49 lines whatever the model's size: the rows are aggregates, and the per-item detail is `--verbose`'s. The suite pins the four screens as golden blocks (`test/fixtures/golden/screens/`: two MLPs and the `dec_wide` decoder), so a pass that silently changes what it does changes a number the suite sees; after a deliberate change, `SEEML_UPDATE_GOLDEN=1 ./build/seeml_screens_test` rewrites them for review.
+The identity manifest and the reduction-order ledger (one line per pass: is its output bit-identical to its input?) are also *in the plan* ([formats.md](formats.md)). The suite pins the screens as golden blocks (`test/fixtures/golden/screens/`); after a deliberate change, `SEEML_UPDATE_GOLDEN=1 ./build/seeml_screens_test` rewrites them for review.
 
 ## Step 3: Run the Update (device)
 
@@ -216,103 +291,79 @@ model_update --model model.smf --data corpus.sds --out updated.smf \
   --loss-log curve.csv
 ```
 
-| flag | meaning (default) |
-|---|---|
-| `--model source.smf` | the model the plan was compiled from (required; must hash-match the plan) |
-| `--data corpus.sds` | the training corpus (required) |
-| `--out updated.smf` | where the committed model is written (`updated_model.smf`) |
-| `--steps N` | optimizer steps (0 = the plan's compiled default); under `--grad-accum G` each consumes `G` micro-batches |
-| `--seed S` | shuffle-permutation seed (0) |
-| `--val-frac F` | held-out fraction for the regression gate (0.1), split by position; 0 gates on the training-loss trend instead. Refused for a plan that compiled its split (`--val-frac` at compile time, S3 #149): the runner recomputes that split and checks its hash |
-| `--checkpoint path` | checkpoint file, hash-bound to the plan |
-| `--checkpoint-every N` | steps between checkpoints (0 = off) |
-| `--resume` | resume from `--checkpoint`. **Strict** (CR4 #221): no file at that path is nothing to resume and starts a fresh run; a file that *is* there and cannot be resumed — corrupt, truncated, an older format, another plan's, written over another corpus, split, `--seed`, `--val-frac` or backend, or one whose stored losses this run does not re-measure to the bit — is refused, exit 1, and left byte for byte as it was (never a fresh run over it). With no `--steps` it trains exactly the **remainder** of the interrupted run, on that run's learning-rate schedule — the checkpoint records the horizon — so the result, and without a validation split the gate's verdict too, is bit-identical to the run left uninterrupted; with `--steps N` it trains N *further* steps from the checkpoint's step and the schedule is stretched to end at step + N. A resume re-measures the gate's starting numbers (one validation pass, two with a best state carried), and runs on the backend the checkpoint was written on |
-| `--loss-log curve.csv` | write the per-step loss curve |
-| `--plan FILE` | the plan to run, for a package built in the disk mode (default: `update_plan.seeu` beside the executable); also overrides an embedded plan. Validated in full either way — version gate, seal, source-model hash; a missing or swapped file is exit 1 |
-| `--backend cpu\|metal\|auto` | the executor (cpu; or `$SEEML_BACKEND`). `cpu` is the bitwise-deterministic reference and builds anywhere; `metal` runs the update on an Apple GPU and is an error where none exists; `auto` takes the GPU when present and says so, else cpu |
-| `--min-improvement F` | commit only if the gated loss fell by at least the fraction F of its initial value (0 = any strict fall) |
-| `--require-accuracy` | additionally require held-out accuracy not to drop; a usage error on plans without class labels or without a validation split |
-| `--attention auto\|cached\|tiled` (compiler) | attention memory: `cached` keeps the `[B·H·S, S]` probability cache from forward to backward, `tiled` keeps four floats per query row and recomputes (about 3× the attention backward, 1.2–1.7× a whole step in the measurements of `docs/benchmarks.md`); `auto` (default) tiles when the caches of all layers exceed `--attention-cache-budget-mib` (256) or, with `--memory-budget-mib N` given, when the step-0 footprint would not fit that budget with them — never the compiling host's memory, so identical inputs give identical plan bytes on every host (F3 #131); a footprint the host cannot hold is still refused by the memory gate, which says when `--attention tiled` would fit. Identical bits either way |
-| `--segment-mask auto\|off\|on` (compiler) | the attention segment mask (#191; plan v25 for the cached family, v26 for the tiled one): a packed window holds several documents joined by the document separator, and with the mask no position attends to another document — keys before a row's document start are masked as the causal ones are, in the train and the eval program, on both backends, by either attention family (the two still compute identical bits). Documents are found by the document separator of the model's tokenizer section, the id the pack stage joins them with (#218): its EOS, unless the EOS is the ChatML turn end `<|im_end|>` (the instruct checkpoints) and the vocabulary has `<|endoftext|>` — then that token, so a turn end inside a chat record (a prompt/response record, or text already rendered in ChatML) is never a document boundary. `auto` (default) decides on the corpus `--data` names: it masks when some window of that corpus holds more than one document — a separator before the window's last input position, counted from the ids, so raw text and the SDS made from it decide alike — and otherwise compiles exactly the unmasked plan; with no `--data`, or a model whose tokenizer names no EOS, it does not mask and says why. `on` masks whatever the corpus, and refuses a model with no EOS; `off` never masks. `auto` is the default on the measurement in `docs/benchmarks.md` ("The segment mask, measured"): scored with one document in its context, masked training is the better on both corpora at three seeds. The analysis screen's `segment mask` row states the decision and its reason. The decision is made at compile time only: a plan compiled without the mask stays unmasked on whatever corpus the device later feeds it. A pre-tokenized `.sds` packed elsewhere with the turn end as its joiner holds no separator, so `auto` finds no multi-document window and does not mask — never a false split. One model is never masked (#218): one whose EOS is `<|im_end|>` and whose vocabulary has no `<|endoftext|>`, where a turn end and a document end are one id and no corpus can tell them apart — masked, every response would be hidden from its own prompt; `auto` compiles unmasked and says why, `on` is refused |
-| `--remat auto\|off\|on` (compiler) | rematerialization (roadmap 2b, F5 #133): `on` recomputes the cheap forward activations (norm outputs, `silu(gate)`, the SwiGLU product, folded chains; never a GEMM or attention output) in the backward instead of holding them across the forward — the same bits, a longer train program, a smaller arena; `auto` (default) does so only when the arena plus the plan would exceed a budget given as `--memory-budget-mib N` — never the compiling host's memory, so identical inputs give identical plan bytes on every host; with no budget, `auto` leaves the plan plain and says so; `off` never. The compile report's `remat` object records the decision and the bytes saved |
-| `--memory-budget-mib N` (compiler) | the memory gate's budget for compile-time decisions that change the plan's bytes (`--remat auto`, `--attention auto`); without it the gate still refuses a compile the host cannot run, but takes no decision that would make the plan host-dependent |
-| `--adapter-only` (compiler) | the adapter-only package (F6 #134, plan v21): every frozen weight is a source ref — read at run time from the model file the plan is bound to by hash, in every program — and the plan carries no rodata: the instructions, the adapters' initial image and the emit table, at adapter scale (SmolLM-135M r8: 35 MB against the 299 MB int8 package). The device commits onto its own copy of the model. An f32 base only, exact arithmetic, a model loaded from a file; the driver refuses the other combinations by name. On Metal the file is bound to the GPU when it fits beside the arena, else its readers run on the CPU (`docs/runtime.md`). |
-| `--validation-scores shipped\|plan` (compiler) | where a narrow-base plan compiled from a file reads the frozen weights in its eval program (E12, plan v17): `shipped`, the default, scores the source model's f32 — the function that ships, exactly; `plan` scores the plan's own int8 / bf16 copies, a proxy for a device that cannot hold the f32 file beside the arena (the 1.5B rung on 16 GB, F5 #133; a phone). The compile report records which (`validation_scores`); an adapter-only plan has no weights of its own and refuses `plan`. |
-| `--eval-every N` | with a validation split, evaluate every N steps and commit the **best** evaluated state rather than the last; default a tenth of the run (at least 1); `0` evaluates only before and after and commits the last state, bit for bit as before |
-| `--patience K` | stop after K consecutive evaluations without a new best (0 = never); needs `--eval-every > 0` and a split |
-| `--report report.json` | write the backend, the gate parameters, the loss and accuracy pairs (`validation_loss[1]` is the committed state's; `best_state` carries its step, the endpoint's loss and the evaluation settings; `validation_scores` says what they score; `relaxed_executions` counts the instructions the backend ran on a relaxed kernel, 0 on the exact kernels — schema 3), the verdict and whether the commit landed as JSON (written last; an unwritable path is a warning, the exit code still carries the verdict) |
-| `--peak-gflops G` | the target's peak in GFLOP/s, for the runtime screen's predicted step and utilization (default: the compile's `--peak-gflops`, baked into the runner; unstated means no prediction) |
-| `--threads N` | the worker-pool width, 1 to 4096 (default: `$SEEML_THREADS`, else the hardware's); 1 runs serially. A throughput knob only: every width computes the same bits |
-| `--clip-mode per_tensor\|global` (compiler) | what `--clip-norm` measures (#190, plan v24): each tensor's own norm (`per_tensor`, the default), or one norm over them all, every gradient scaled by the one factor (`global`; it needs `--clip-norm` > 0) |
-| `--moments f32\|int8` (compiler) | how AdamW keeps its moments (S5 #192, plan v27): `f32` (the default — a plan that does not ask is byte for byte the plan it was, and stays a v26 plan) or `int8`, block-wise 8-bit — per block of 256 values an f32 scale, m (sign and magnitude) and v on a logarithmic code (eight levels an octave), dequantized and requantized inside each step with an unbiased rounding whose dither is a stateless hash of the step and the element — deterministic, so a run is bit-identical across thread counts and across a checkpoint (opcode 58; the codes and the hash in [formats.md](formats.md)). It changes the arithmetic, so it is never a default: the analysis screen's `8-bit moments` row and the ledger's `quantized` line say so, and the frontend screen's `step-0 moments` row gives the accountant's estimate of the narrower state (3.94× fewer bytes than f32). Only adapter parameters carry moments, so on a LoRA plan the saving is small — 1–1.5 % of the arena on the scale ladder (F5 #133) — see `docs/benchmarks.md` ("8-bit moments, measured") for the loss it costs. Needs `--optimizer adamw`; the checkpoint carries the narrower state unchanged in format, and a resumed run is bit-identical |
-| `--force` | commit even if the gate shows no improvement |
+The runner verifies the plan, trains, gates and commits ([runtime.md](runtime.md) walks through each stage). Its flags (`--data`, `--steps`, `--val-frac`, `--report` and `--peak-gflops` share a compiler flag's name, not its meaning):
 
-What happens, in order:
+| Flag | Default | Meaning |
+|---|---|---|
+| `--model source.smf` | required | the model the plan was compiled from; must hash-match |
+| `--data corpus` | required | a `.sds`, or a `.txt` / `.jsonl` ingested as at compile time, with the model's (the plan's) tokenizer section |
+| `--out updated.smf` | `updated_model.smf` | the committed model |
+| `--steps N` | 0 = the plan's | optimizer steps; a fresh run's must exceed the plan's warmup |
+| `--seed S` | 0 | the shuffle seed |
+| `--val-frac F` | 0.1 | the held-out tail fraction, in [0, 1); 0 gates on the training-loss trend. Refused for a plan that compiled its split |
+| `--eval-every N` | a tenth of the run, at least 1 | evaluate every N steps, commit the **best** state; 0: before and after only. Needs a split |
+| `--patience K` | 0 = never | stop after K evaluations without a new best; needs `--eval-every` > 0 and a split |
+| `--min-improvement F` | 0 | the gated loss must fall by this fraction, in [0, 1) |
+| `--require-accuracy` | off | held-out accuracy must not drop; needs class labels and a split |
+| `--force` | off | commit even if the gate rejects |
+| `--checkpoint FILE` | none | the checkpoint, bound to the plan by hash |
+| `--checkpoint-every N` | 0 = off | steps between checkpoints; needs `--checkpoint` |
+| `--resume` | off | continue the run `--checkpoint` holds |
+| `--loss-log curve.csv` | none | the per-step training loss, as CSV |
+| `--report report.json` | none | the run as JSON (schema 3) |
+| `--plan FILE` | embedded, else `update_plan.seeu` beside the binary | the plan to run, validated in full |
+| `--backend cpu\|metal\|auto` | `cpu`, or `$SEEML_BACKEND` | `metal` is an error where no Apple GPU exists; `auto` takes one when present |
+| `--threads N` | `$SEEML_THREADS`, else the hardware's | the pool width, 1 to 4096 |
+| `--peak-gflops G` | the compile's | the peak the runtime screen predicts against |
+| `--help` / `-h` | | the usage, exit 0 |
 
-1. **Load + verify** — the plan's hash is checked, then every instruction operand is bounds-validated *before anything executes*. One arena allocation, sized at compile time. A corrupt or foreign plan is refused at this door.
-2. **Split + shuffle** — the last `--val-frac` (here 10%) of the corpus is held out for validation, unless the plan compiled its split: then the held-out records are the ones the compile named (a seeded function of the record count, recomputed here and checked by hash — a corpus that does not yield them is refused, and `--val-frac` is not this run's decision). Training batches are then served through a seeded per-epoch permutation. Same `--seed`, same batches, same bits — on any machine.
-3. **Train** — N steps of forward + backward + clip + optimizer. Interruptible: checkpoints (`--checkpoint`, `--checkpoint-every`) are hash-bound to the plan and fsync-durable, and `--resume` picks up from one — optimizer momentum, step counter, *and* the data-shuffle position, which is replayed so a resumed run produces the same bits as one that was never interrupted. `--steps` after `--resume` counts further steps, not a total. A non-finite loss aborts immediately rather than continuing on garbage.
-4. **Gate** — validation loss is evaluated before training, every `--eval-every` steps, and after, with the plan's eval program; the state that scored best is the one gated and committed (the log line names its step and the endpoint's loss; the report's `best_state` records both). A resume keeps the *source model's* "before" rather than scoring the resumed adapter — re-measured on the source state and held to the checkpoint's bits, never taken on trust — and refuses a `--seed` or `--val-frac` other than the first run's (exit 1, a refused checkpoint). No improvement — or less than `--min-improvement`, or a dropped accuracy under `--require-accuracy` — → exit code 3 and the device is left *untouched* (`--force` overrides, if you must). The gate line names the failing gate and the backend that produced the numbers.
-5. **Merge + commit** — deltas `Δ = (α/r)·A@B` are materialized and added to the pristine f32 weights of the source file (which must hash-match the plan), written durably, renamed atomically. A power cut at any moment leaves the old model or the new one — never a torn file.
+Each "needs", and a `--steps` inside the warmup, is a usage error (exit 2) found before anything loads; `--val-frac` against a compiled split is exit 2 too, but only after the plan, the model and the corpus are loaded. The runner is less strict than the compiler in two ways: a flag given twice takes its first value, and `--resume` without `--checkpoint` is ignored.
 
-After the gate, the device prints the runtime screen: the plan's own rows — recomputed from the plan it loaded, with the compile's `--peak-gflops` baked in (a run's `--peak-gflops` overrides it) — beside what this run measured. The demo package (`tool/export_model.py --demo`, compiled with `--peak-gflops 500`), on an M5 on battery:
+**`--resume` is strict.** No file at the `--checkpoint` path starts a fresh run. A file that *is* there and cannot be resumed — corrupt, truncated, an older format, another plan's, written over another corpus, split, `--seed`, `--val-frac` or backend, or one whose stored losses this run does not re-measure to the bit — is refused, exit 1, and left as it was. Without `--steps` the resume trains exactly the **remainder** of the interrupted run, bit-identical to the uninterrupted run; `--steps N` trains N *further* steps, the schedule stretched to end there. A resume re-measures the gate's starting numbers and runs on the checkpoint's backend.
+
+**`--report`** holds the backend, the gate, the loss and accuracy pairs (`validation_loss[1]` is the committed state's), `best_state`, `relaxed_executions`, the runtime screen (`"runtime"`), the verdict and whether the commit landed. **`--loss-log`** is written once training ends, one row per step this run trained, numbered from 1, so a resumed run's log covers the resumed part only.
+
+After the gate, the device prints the runtime screen: the plan's own rows beside what this run measured. The `--demo` package, compiled and run with every default on the CPU of an Apple M5:
 
 ```
 runtime — planned by the compiler, measured by the device
-  planned memory           55,680 B (54.4 KiB)           arena + plan: the resource contract the device checks
-  work per step            84,992 FLOP                   GEMM + attention work of one optimizer step
-  predicted step           0.00017 ms                    the work ÷ the target peak
-  backend                  cpu                           the executor that ran the plan
-  steps                    300                           optimizer steps trained
-  measured step            0.011 ms                      training wall time ÷ steps, evaluations excluded
-  achieved                 7.4 GFLOP/s                   the work per step ÷ the measured step
-  utilization              1.5 %                         achieved ÷ the target peak
-  peak RSS                 6,799,360 B (6.5 MiB)         the process's resident peak, as the OS reports it
-  RSS ÷ planned            122.115                       the resident peak ÷ the planned memory
-  train loss, start        1.3096 nats                   the mean loss over the run's first window of steps
-  train loss, end          0.1664 nats                   the mean loss over the run's last window of steps
-  validation loss, start   1.4304 nats                   the held-out loss before training
-  validation loss, end     0.0988 nats                   the held-out loss of the state the gate weighed
+  planned memory           65,216 B (63.7 KiB)           arena + plan: the resource contract the device checks
+  measured step            0.021 ms                      training wall time ÷ steps, evaluations excluded
+  achieved                 7.9 GFLOP/s                   the work per step ÷ the measured step
+  peak RSS                 10,027,008 B (9.6 MiB)        the process's resident peak, as the OS reports it
+  validation loss, end     0.1078 nats                   the held-out loss of the state the gate weighed
   input-blind loss         1.3261 nats                   the training labels' entropy: an input-blind predictor's loss
-  validation accuracy      0.9559                        the held-out accuracy of the state the gate weighed
-  verdict                  accepted                      the gate's decision on the update
 ```
 
-The measured step is the steps alone — staging the batch, the train program, the optimizer — with evaluations and checkpoints excluded; achieved is the work ÷ that step, and utilization is achieved ÷ the peak (here a toy plan on a 500 GFLOP/s statement: the gap is the point of the row). Peak RSS is the whole process, so a 54 KiB plan sits under 6.5 MiB of runtime. The input-blind loss is the entropy of the training labels — what a model that ignored its input would score, a reference level rather than a bound: this run ends at 0.0988 nats on held-out data against 1.3261, so it learned from its inputs. `--report` carries the same rows under `"runtime"`.
+The full screen adds the hashes, the backend, threads, steps, the losses at start and end, accuracy, the energy meter and the verdict (accepted, rejected, forced or stopped).
 
-With `--checkpoint` and `--checkpoint-every`, the storage role adds three rows after the resident peak. The same package, checkpointing every 100 of its 300 steps:
+Peak RSS is the whole process, so a 64 KiB plan sits under 9.6 MiB. The input-blind loss is a reference level, not a bound: ending at 0.1078 nats against 1.3261, this run learned from its inputs. A stated peak (`--peak-gflops`, or on Metal the compile's `--gpu-peak-gflops`) adds the predicted step and utilization; a Metal run adds the GPU's energy per token; checkpointing adds `checkpoints`, `per checkpoint` and `fsyncs per checkpoint`.
 
-```
-  checkpoints              3                             the durable checkpoints the run saved
-  per checkpoint           16,240 B (15.9 KiB)           bytes written per checkpoint, the mean
-  fsyncs per checkpoint    2.0                           the file's and its directory's, the mean
-```
+Exit codes are the API for your update orchestrator:
 
-Each checkpoint is the plan's persistent segment behind a header, staged beside the destination, synced, renamed into place, and its directory synced: two fsyncs, or one on a filesystem that refuses a directory fsync, and one on Windows, where the rename is written through instead. The bytes are a mean because a checkpoint also carries the best state while it differs from the segment.
+| Code | Meaning |
+|---|---|
+| `0` | committed |
+| `1` | failed, the model untouched (a refused plan, model, corpus or checkpoint, a non-finite loss, a failed merge or commit) |
+| `2` | a bad command line, or a flag that cannot apply to this plan |
+| `3` | rejected by the gate, the model untouched |
+| `4` | committed, but `--report`, `--loss-log` or `<out>.export.json` could not be written |
+| `5` | stopped by SIGINT or SIGTERM at a step boundary: nothing committed; with `--checkpoint`, `--resume` finishes the run |
 
-Exit codes are the API for your update orchestrator: `0` committed, `1` runtime error, `2` bad arguments, `3` regression-gate rejection, `4` committed but `--report` or `--loss-log` could not be written, `5` stopped by SIGINT/SIGTERM at a step boundary — nothing merged or committed, and with `--checkpoint` the run is resumable. `--loss-log` writes the full per-step CSV loss curve once training completes (it is not appended live, so tail it after the run, not during).
+An output lost on another path leaves the code as it was: a rejection is still `3`, a stop `5`.
 
 ## Threading and Determinism
 
-Both halves parallelize: the compiler's byte-heavy passes (int8 quantization, adapter initialization, plan embedding) and the runtime's kernels, plus a feeder thread that stages the next batch while the current step computes. Control it with one variable:
+The compiler's byte-heavy passes and the runtime's kernels run in parallel, and a feeder thread stages the next batch while a step computes. `--threads` or one variable sets the width:
 
 ```bash
 SEEML_THREADS=1 model_update ...   # fully serial: no thread is ever created
 SEEML_THREADS=4 model_update ...   # pin the pool width; default = all cores
-SEEML_METAL_PROFILE=1 model_update --backend metal ...   # per-kernel GPU time at exit (serializes; diagnostic only)
-SEEML_METAL_PROFILE=1 model_update --backend metal --val-frac 0 --eval-every 0 ...   # the train-only profile: every pass a training pass
-SEEML_METAL_SPANS=1 model_update --backend metal ...     # per command buffer: GPU busy vs CPU wall, the time outside kernels
+SEEML_METAL_PROFILE=1 model_update --backend metal --val-frac 0 --eval-every 0 ...   # per-kernel GPU time, train-only: the profile to decide on
+SEEML_METAL_SPANS=1 model_update --backend metal ...     # per command buffer: GPU busy vs CPU wall
 ```
 
-The profile's header counts the forward and backward passes it saw (at the loss opcodes), so a reader can tell a train-only profile from one taken with validation on, where the evaluations' forward passes outnumber the backward ones many to one and every per-family share reads too forward-heavy. Kernel decisions are taken on the train-only profile.
-
-Here's the property that makes this knob safe to turn: parallel execution is **bitwise-deterministic**. Work is split into chunks whose boundaries depend only on the problem shape (never the thread count), and reductions combine per-chunk partials in a fixed order — so the same plan, data, and seed produce the *same bits* at any thread count. Thread count is a throughput knob, not a numerics knob. Practically: a loss curve from an 8-core dev board reproduces exactly on a single-core target, and any bug you find is reproducible by construction. ([runtime.md](runtime.md) explains the mechanism.)
-
-This is a tested contract, not an aspiration:
-`ParallelFor.OrderedPartialReductionIsBitwiseThreadCountInvariant`
-(`test/source/parallel/parallel_for_test.cc`) proves the substrate, and
-the `ParallelDeterminism` suite (`test/runtime/executor/kernels_test.cc`)
-re-proves every kernel family bit-for-bit across thread counts.
+What makes the width safe to turn: on the CPU, parallel execution is **bitwise-deterministic**. Chunk boundaries depend only on the problem shape and reductions combine in a fixed order, so the same plan, data and seed give the *same bits* at any width — a loss curve from an 8-core dev board reproduces exactly on a single-core target. A Metal run is bitwise run-to-run on its device; CPU and Metal agree at tolerance ([runtime.md](runtime.md)). `ParallelFor.OrderedPartialReductionIsBitwiseThreadCountInvariant` (`test/source/parallel/parallel_for_test.cc`) and the `ParallelDeterminism` suite (`test/runtime/executor/kernels_test.cc`) test it.
 
 ## Development
 
@@ -332,4 +383,4 @@ cmake -B build-fuzz -DSEEML_FUZZ=ON && cmake --build build-fuzz --target seeml_f
 cp -r test/fuzz/seeds corpus && ./build-fuzz/seeml_fuzz_formats -timeout=25 -rss_limit_mb=2048 corpus
 ```
 
-The test tree mirrors the source tree one-to-one — a suite lives where its subject lives — and [test/README.md](../test/README.md) explains the layout and the in-tree harness. The thread sanitizer build is not decoration: it's the mechanical proof that the worker pool and the feeder handoff are race-free, and the fuzzer hammers the binary-format parsers with hostile bytes — the same parsers whose paranoia [formats.md](formats.md) describes.
+The test tree mirrors the source tree; [test/README.md](../test/README.md) explains it. The thread-sanitizer build proves the pool and feeder race-free; the fuzzer feeds the format parsers hostile bytes.
