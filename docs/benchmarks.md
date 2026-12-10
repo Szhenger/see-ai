@@ -381,9 +381,11 @@ but about 0.8 of MLX's bf16 on both models: MLX is the one comparator SeeAI
 trails on the GPU. On
 the CPU, the exact portable kernels reach only 0.27–0.38 of compiled
 PyTorch — the largest gap — while the Accelerate path is within a few
-percent of it. Speed is not bought with different arithmetic: a PyTorch
-twin run matches SeeAI's per-step training loss within 2.5e-5 over 300
-steps.
+percent of it. On the exact GPU path, speed is not bought with different arithmetic:
+for SmolLM-135M a PyTorch twin run matches SeeAI's per-step training loss
+within 2.5e-5 over 300 steps (Qwen was not measured; the relaxed rows use
+other arithmetic). Qwen's relaxed plans hold no certificate on that
+corpus either: they were not certified in that run.
 
 ## History
 

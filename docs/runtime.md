@@ -35,7 +35,7 @@ What could a hostile — or merely corrupted — plan file do to a naive loader?
 4. **The relaxed permit.** A plan with relaxed instructions loads only in the binary built for it (see the relaxed family).
 5. **The arena.** One zeroed allocation of the compiler-computed size, aligned to 16 KiB (`kArenaAlignment`) so a GPU can wrap it without a copy, seeded with the persistent segment's initial image. A size the host cannot hold is refused first.
 
-The arena is the only memory the *plan* addresses, not the only allocation: the engine also holds the decoded programs, the gate's best-state copy, and the scratch some kernels own.
+The arena is the only memory the *plan* writes (it also reads rodata and, in some plans, the source model), and it is not the only allocation: the engine also holds the decoded programs, the gate's best-state copy, and the scratch some kernels own.
 
 A plan may be embedded in the binary, read into a buffer, or mapped copy-on-write (`LoadFromFileMapped`); the checks are the same, and a failed load leaves the previous plan usable.
 
@@ -140,7 +140,7 @@ Kernel-owned scratch is never a source of bits: per-thread buffers for the K-til
 Exact f32 arithmetic is the default. From plan v18 the compiler (`--precision certified-bf16`) may mark a frozen-weight GEMM `kFlagRelaxed`; v20 extends the mark to tiled attention. The bit is a *permission*, never a demand: the exact kernel is always a valid execution.
 
 - **cpu** takes it for a GEMM with an f32 or int8 weight, and only when built with `SEEML_ACCELERATE` (the emitted `build.sh` sets it on Apple hosts for a relaxed plan): the product runs on Accelerate's SGEMM, int8 widened a panel at a time (4 MiB, or 256 output columns if larger) into a backend-owned buffer. A bf16 base, and attention, stay on the portable kernels.
-- **metal** takes it for a non-skinny, unbatched GEMM where Metal 4 tensor ops exist (macOS 26 or later): `k_to_bf16` rounds the activation to bfloat16, and a tensor-op tile multiplies it against the *exact* stored weight. Without Metal 4 the device line says so and the exact kernels run. A long K is split into 1,024-column slabs, in a private workspace bounded at 128 MiB.
+- **metal** takes it for an unbatched GEMM whose every dimension exceeds 16, where Metal 4 tensor ops exist (macOS 26 or later): `k_to_bf16` rounds the activation to bfloat16, and a tensor-op tile multiplies it against the *exact* stored weight. Without Metal 4 the device line says so and the exact kernels run. A long K is split into slabs of at least 1,024 columns, in a private workspace bounded at 128 MiB.
 - **metal** runs relaxed tiled attention as `k_attn_{fwd,dq,dk,dv}_tiled_mma` at head widths up to 64; wider heads run exact. This needs no Metal 4.
 
 A relaxed dispatch is still bitwise run-to-run on its device. Its bits differ from the exact kernels' — by about one bf16 rounding of the activation for a GEMM, by f32 summation order for attention — and the plan's numerics certificate prices that difference ([formats.md](formats.md)).

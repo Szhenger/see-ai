@@ -85,7 +85,8 @@ number (a NaN would read as green), in any report it reads, is refused by
 name (exit 1); a threshold outside [0, 1) is a usage error (exit 2). A
 rolling baseline from another `seeml_version` is refused (re-seed, or
 `--across-releases`); the pinned epoch baseline spans releases, with a
-NOTE.
+NOTE. A baseline taken on another CPU model is refused too (exit 1)
+unless `--across-hosts` is passed.
 
 **`autotune.py`** sweeps CPU GEMM tile arms through `seeml-bench
 --gemm-tiles` — round-robin over rounds, **medians of medians**, each arm

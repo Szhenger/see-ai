@@ -466,7 +466,8 @@ no release automation; versioning is a manual edit of
 
 The C++ tools, `pack_update.py` and `autotune.py` exit 0 when the work is
 done, 1 when it failed and 2 on a bad command line (`STYLE.md` §4 names
-`seeml-bench`'s gap).
+`seeml-bench`'s gap; `autotune.py` exits 1, not 2, for an out-of-range
+`--rounds`, `--steps-lo`/`--steps-hi` or `--min-gain`).
 
 - **`seeml-update-compile`** — the compiler driver. Strict argument cursor
   (unknown flag, missing value, trailing garbage, or numeric overflow is a

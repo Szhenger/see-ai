@@ -8,7 +8,7 @@ product, vendored into every package and run on the device. The
 [compiler](../compiler/README.md) already decided everything, so what's
 left is deliberately boring: one pre-planned arena (a single 16
 KiB-aligned allocation the loader makes, and the only memory the plan
-addresses), one thread pool, four fixed programs (train, eval, merge, step),
+writes), one thread pool, four fixed programs (train, eval, merge, step),
 and a dispatch loop. Its real job, beyond executing, is refusing to execute
 anything it cannot first prove safe.
 

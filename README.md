@@ -99,7 +99,8 @@ What SeeAI can train today, stated up front:
   the default length on the docs corpus.
 - **Shapes.** The batch is fixed at compile time and the dataset must
   match it; `--grad-accum G` sums `G` micro-batches per optimizer step.
-- **Machines.** The compiler tiles for the host it runs on; the package
+- **Machines.** CPU GEMM tiles travel in the plan: the runtime's defaults,
+  or this host's entry from the tuner's table (`--kernel-policy`); the package
   cross-compiles (set `CXX`). The CPU backend is the default and the
   bitwise reference; on Apple hosts `--backend metal|auto` trains on the
   GPU, bitwise run to run and within tolerance of the CPU. macOS and Linux
