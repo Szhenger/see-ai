@@ -124,7 +124,7 @@ def merge(readings: Sequence[Reading]) -> Reading:
                 "runs": len(readings)}
 
     def median(key: str) -> Optional[float]:
-        values = sorted(r[key] for r in read if r.get(key) is not None)
+        values = sorted(float(r[key]) for r in read if r.get(key) is not None)
         if not values:
             return None
         n = len(values)
@@ -292,7 +292,7 @@ def describe(reading: Reading) -> Optional[str]:
         return None
     power = reading.get("power") or {}
     where = ", ".join(x for x in (
-        {"AC": "on AC power", "Battery": "on battery"}.get(power.get("source"), ""),
+        {"AC": "on AC power", "Battery": "on battery"}.get(str(power.get("source")), ""),
         "Low Power Mode on" if power.get("low_power_mode") else "") if x)
     if reading.get("mean_active_mhz") is not None:
         clock = (f"GPU at {reading['mean_active_mhz']:.0f} of "
