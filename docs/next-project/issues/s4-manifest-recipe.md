@@ -3,7 +3,7 @@ title: "SeeAI S4: the identity manifest and the recipe file — every input hash
 number: 150
 labels: enhancement,correctness,python-plane,doctrine
 plane: Python plane
-milestone: SeeAI v1.0.0.B
+milestone: SeeML v1.0.0.B
 priority: P1
 ---
 ## Root cause

@@ -3,7 +3,7 @@ title: "SeeAI S8: the style contract — write the house style down and enforce 
 number: 154
 labels: enhancement,docs,design,testing
 plane: Gates & docs
-milestone: SeeAI v1.0.0.B
+milestone: SeeML v1.0.0.B
 priority: P2
 ---
 ## Root cause

@@ -3,7 +3,7 @@ title: "SeeAI CR4: storage and egress durability — checkpoint metadata dropped
 number: 145
 labels: bug,correctness,core-plane
 plane: Core plane
-milestone: SeeAI v1.0.0.B
+milestone: SeeML v1.0.0.B
 priority: P1
 ---
 ## Root cause

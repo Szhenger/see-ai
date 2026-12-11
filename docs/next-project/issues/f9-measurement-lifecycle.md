@@ -3,7 +3,7 @@ title: "SeeAI F9: measurement and lifecycle — a train-only Metal profile, the 
 number: 140
 labels: enhancement,testing,docs,frontier-parity
 plane: Gates & docs
-milestone: SeeAI v1.0.0.A
+milestone: SeeML v1.0.0.A
 priority: P1
 ---
 ## Root cause: numbers that gate decisions were taken on the wrong object (2026-09-24 systems review)

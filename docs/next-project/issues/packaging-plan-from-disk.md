@@ -3,7 +3,7 @@ title: "SeeAI packaging: load the update plan from disk — embedded plans above
 number: 158
 labels: bug,design,sev:medium,core-plane
 plane: Core plane
-milestone: SeeAI v1.0.0.B
+milestone: SeeML v1.0.0.B
 priority: P1
 ---
 ## Root cause

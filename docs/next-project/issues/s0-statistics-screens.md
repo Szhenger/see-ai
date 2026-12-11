@@ -3,7 +3,7 @@ title: "SeeAI S0: no leaky abstractions — every subsystem prints its first-pri
 number: 146
 labels: enhancement,doctrine,design,docs
 plane: Gates & docs
-milestone: SeeAI v1.0.0.B
+milestone: SeeML v1.0.0.B
 priority: P0
 ---
 ## Why

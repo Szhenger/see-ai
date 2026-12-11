@@ -3,7 +3,7 @@ title: "SeeAI S2: the tokenizer subsystem — raw text into the frontend, an SMF
 number: 148
 labels: enhancement,core-plane,python-plane,doctrine
 plane: Core plane
-milestone: SeeAI v1.0.0.B
+milestone: SeeML v1.0.0.B
 priority: P0
 ---
 ## Root cause

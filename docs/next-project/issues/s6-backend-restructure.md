@@ -3,7 +3,7 @@ title: "SeeAI S6: backend restructure — architecture, allocation, selection, a
 number: 152
 labels: enhancement,core-plane,design
 plane: Core plane
-milestone: SeeAI v1.0.0.B
+milestone: SeeML v1.0.0.B
 priority: P1
 ---
 ## Root cause

@@ -3,7 +3,7 @@ title: "SeeAI CR1: a non-finite policy — NaN and Inf refused at the boundary: 
 number: 142
 labels: bug,correctness,core-plane,doctrine
 plane: Core plane
-milestone: SeeAI v1.0.0.B
+milestone: SeeML v1.0.0.B
 priority: P0
 ---
 ## Root cause

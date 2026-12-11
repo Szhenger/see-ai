@@ -4,7 +4,7 @@ number: 130
 labels: enhancement,efficiency,core-plane,doctrine,frontier-parity
 plane: GPU backend
 origin: Frontier Outlook
-milestone: SeeAI v1.0.0.A
+milestone: SeeML v1.0.0.A
 priority: P0
 ---
 ## Why

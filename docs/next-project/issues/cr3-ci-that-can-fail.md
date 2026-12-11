@@ -3,7 +3,7 @@ title: "SeeAI CR3: CI that can fail — the seam job's lost exit status first, t
 number: 144
 labels: bug,testing,correctness
 plane: Gates & docs
-milestone: SeeAI v1.0.0.B
+milestone: SeeML v1.0.0.B
 priority: P0
 ---
 ## Root cause
