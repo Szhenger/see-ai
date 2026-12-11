@@ -9,7 +9,7 @@ priority: P0
 ---
 ## Why
 
-SeeAI's Metal backend computes every GEMM in f32 (bf16/int8 are
+SeeML's Metal backend computes every GEMM in f32 (bf16/int8 are
 *storage* formats widened into f32 panels, #71/#102). MLX runs bf16 or
 TF32 by default and, on M5-class GPUs, can reach the per-core neural
 accelerators. That precision gap — not compiler design — is the largest
@@ -118,7 +118,7 @@ hash.
 Re-measured on the F7-era kernels beside MLX-LM in the same session
 (`docs/ledger/f2-2026-10-23/`): relaxed 4,392–4,395 tok/s, 0.74× of MLX-LM
 all-bf16 (5,929 today), exact 0.97× of true-f32. The host itself read
-about 1.3× faster than on 10-15 for every row, SeeAI's and MLX's alike,
+about 1.3× faster than on 10-15 for every row, SeeML's and MLX's alike,
 so only same-session ratios are quoted. Open, and newly so: the plan is
 granted under the settings the 10-15 and 10-19 certificates used
 (`--steps 2 --max-site-error 1e-4 --max-loss-deviation 1e-2`) and refused

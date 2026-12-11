@@ -9,9 +9,9 @@ priority: P2
 ---
 ## Why
 
-SeeAI's claim is on-device training with no Python, but every measurement
+SeeML's claim is on-device training with no Python, but every measurement
 so far is from a MacBook. The frontier frameworks are not designed to run
-on a phone; this is where SeeAI's doctrine (one arena, validated plans,
+on a phone; this is where SeeML's doctrine (one arena, validated plans,
 gates that score what ships, #95) should turn into a product advantage —
 and it is unmeasured.
 

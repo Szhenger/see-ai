@@ -1,4 +1,4 @@
-# Building SeeAI
+# Building SeeML
 
 ## What does it even mean to "build" a program?
 

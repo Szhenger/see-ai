@@ -101,7 +101,7 @@ cosine + warmup* ends 0.36 / 0.21 nats above the baseline at 300 steps, and
 at 1,200 steps still never reaches the default's best state (3.787 / 3.732
 against 3.640) — though it does not collapse as the default does (6.46 at
 step 1,200; the best-state gate hides that when there is a split).
-The rows are SeeAI's only, on battery (losses reproduce bit for bit; no step
+The rows are SeeML's only, on battery (losses reproduce bit for bit; no step
 time is quoted). What would carry each claim: a matched-learning-rate rank
 sweep on data that does not overfit in 300 steps (alpha / sqrt(r)); a
 global-norm clip (clipping); more data (the rate: the longer horizon is
@@ -118,7 +118,7 @@ seeds 42 / 7 / 123 (−0.020 / −0.030 / −0.037 nats committed), rank 4
 and `warmup` left to 5 % of the budget, `kWarmupAuto`). Plans compiled with
 `--lr 1e-3 --lr-schedule const` are the old plans (identity on 17 fixtures).
 Clipping stays off (per tensor and global, #190, both neutral under AdamW)
-and α/r stays the scale. Acceptance 1 holds with SeeAI rows; the frontier
+and α/r stays the scale. Acceptance 1 holds with SeeML rows; the frontier
 harness's torch / MLX-LM rows still train constant schedules.
 
 ## Acceptance

@@ -1,7 +1,7 @@
-# The SeeAI Journey: From SeeC to SeeAI
+# The SeeML Journey: From SeeC to SeeML
 
 This is the project's git history: 635 commits from April 30,
-2025 to the SeeAI update compiler of July 2026. The work came in three
+2025 to the SeeML update compiler of July 2026. The work came in three
 bursts (June 2025, May 2026, July 2026) between long quiet stretches, and
 the project reinvented itself twice.
 
@@ -53,12 +53,12 @@ inference compiler:
 Discipline arrived alongside: CMake, `.clang-format` and `.clang-tidy`
 (Google style), and in early June, tests and architecture documentation.
 
-## Phase 4 — SeeAI: the update compiler (July 2026)
+## Phase 4 — SeeML: the update compiler (July 2026)
 
-On **July 12, 2026** SeeC++ became **SeeAI**, and on July 16 "Engineer the
-SeeAI Model Update Compiler" removed the inference-pipeline sources and
+On **July 12, 2026** SeeC++ became **SeeML**, and on July 16 "Engineer the
+SeeML Model Update Compiler" removed the inference-pipeline sources and
 reoriented the product around model updates and training — the README's
-title then was "SeeAI: An ML Update Compiler (How to Train Your Local
+title then was "SeeML: An ML Update Compiler (How to Train Your Local
 Model)".
 
 The rest of July:
@@ -124,5 +124,5 @@ implementation-defined algorithm. The audit closed with a clean
 
 From a hand-rolled C compiler (SeeC, July 2025), through a C++ rewrite that
 pivoted into an ONNX inference compiler (SeeC++, October 2025 – June 2026),
-to SeeAI, a model-update compiler adversarially audited and hardened in
+to SeeML, a model-update compiler adversarially audited and hardened in
 July 2026.

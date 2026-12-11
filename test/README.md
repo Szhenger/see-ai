@@ -1,8 +1,8 @@
-# The SeeAI Test Tree
+# The SeeML Test Tree
 
 ## How do you trust a compiler?
 
-SeeAI claims it differentiates your model correctly, plans every byte of memory without collisions, survives power cuts, and produces identical bits at any thread count. Each claim is *checkable* — which is what this tree is for. **A suite lives where its subject lives**: if you can find the code, you can find its tests. Each C++ suite is one executable, `seeml_<name>`; the line beside it says what it proves.
+SeeML claims it differentiates your model correctly, plans every byte of memory without collisions, survives power cuts, and produces identical bits at any thread count. Each claim is *checkable* — which is what this tree is for. **A suite lives where its subject lives**: if you can find the code, you can find its tests. Each C++ suite is one executable, `seeml_<name>`; the line beside it says what it proves.
 
 ```
 test/

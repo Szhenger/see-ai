@@ -1,8 +1,8 @@
-# The SeeAI Runtime
+# The SeeML Runtime
 
 ## A virtual machine whose instruction set is *training*
 
-SeeAI's runtime is a virtual machine whose opcodes happen to be forward
+SeeML's runtime is a virtual machine whose opcodes happen to be forward
 passes, gradients and optimizer steps — the **zero-dependency** half of the
 product, vendored into every package and run on the device. The
 [compiler](../compiler/README.md) already decided everything, so what's

@@ -1,4 +1,4 @@
-# SeeAI House Style
+# SeeML House Style
 
 What the tree already does, written down. Where the tree is not yet
 uniform, the rule is stated and the gap is named. Layout is whatever

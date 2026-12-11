@@ -1,10 +1,10 @@
-# The SeeAI Update Compiler
+# The SeeML Update Compiler
 
 ## What is a compiler, anyway?
 
 Recall that a compiler is a program that translates a *source language* into a *target language* — classically, C into machine code. But nothing about that definition requires the source to be C. A compiler is really just a promise: give me something declarative, and I will hand you back something executable, having made every decision that could possibly be made early, so that nothing is left to chance later.
 
-SeeAI's compiler makes exactly that promise about *training a neural network*. Its source language is a frozen model (an `.smf` file) plus a configuration — "adapt this model with rank-8 LoRA, cross-entropy loss, AdamW, 1,000 steps." Its target language is a `.seeu` **update plan**: four flat streams of 64-byte instructions (train, evaluate, merge, and — under gradient accumulation — the optimizer step on its own), plus every constant and every byte of memory layout the job will ever need. The device that runs the plan doesn't plan anything. It just executes.
+SeeML's compiler makes exactly that promise about *training a neural network*. Its source language is a frozen model (an `.smf` file) plus a configuration — "adapt this model with rank-8 LoRA, cross-entropy loss, AdamW, 1,000 steps." Its target language is a `.seeu` **update plan**: four flat streams of 64-byte instructions (train, evaluate, merge, and — under gradient accumulation — the optimizer step on its own), plus every constant and every byte of memory layout the job will ever need. The device that runs the plan doesn't plan anything. It just executes.
 
 Why go to all this trouble? Because everything a compiler decides ahead of time is something that *cannot go wrong on the device*. A shape mismatch, an out-of-memory surprise, a difference between the graph you trained and the graph you evaluated — all become compile-time errors on your build machine instead of runtime failures in the field.
 
@@ -68,7 +68,7 @@ and refuses any model whose bound exceeds the budget (`--memory-budget-mib`, by 
 
 Why do compilers bother with an *intermediate* representation at all? Why not translate input directly to output instructions?
 
-Because an IR is the one data structure every stage can agree on. The parser produces it, autodiff rewrites it, the memory planner walks it, the lowerer consumes it — and each can be written, tested and verified against the IR's invariants alone, in blissful ignorance of the others. SeeAI's IR is **SIR** (`frontend/representation/`, façade `sir.h`).
+Because an IR is the one data structure every stage can agree on. The parser produces it, autodiff rewrites it, the memory planner walks it, the lowerer consumes it — and each can be written, tested and verified against the IR's invariants alone, in blissful ignorance of the others. SeeML's IR is **SIR** (`frontend/representation/`, façade `sir.h`).
 
 SIR is in **SSA form** — *static single assignment*: every value is defined exactly once and used any number of times. Think of a spreadsheet where each cell is computed once from earlier cells and never overwritten. That one rule buys a lot:
 
@@ -136,7 +136,7 @@ One subtlety: a weight *tied* across several matmuls gets **one** adapter pair. 
 
 ### Automatic differentiation: the chain rule, run in reverse, by a compiler
 
-Here is the pass that earns the word "calculus" in its folder name. Training needs gradients — the direction in which each trainable parameter should move to reduce the loss. Frameworks like PyTorch compute these by taping operations at runtime. SeeAI cannot afford a tape (the device executes a *fixed* instruction stream), so `TrainableAutodiff` (`analysis/calculus/autodiff.cc`) does something more interesting: it **synthesizes the backward pass as more SIR**, at compile time. Differentiation becomes a graph rewrite.
+Here is the pass that earns the word "calculus" in its folder name. Training needs gradients — the direction in which each trainable parameter should move to reduce the loss. Frameworks like PyTorch compute these by taping operations at runtime. SeeML cannot afford a tape (the device executes a *fixed* instruction stream), so `TrainableAutodiff` (`analysis/calculus/autodiff.cc`) does something more interesting: it **synthesizes the backward pass as more SIR**, at compile time. Differentiation becomes a graph rewrite.
 
 First, the math. Recall the chain rule: if `L = f(g(h(x)))`, then `dL/dx = f′·g′·h′`. For a network, `L` is a scalar loss and the object of interest is `∂L/∂v` for every value `v` — the **adjoint** of `v`. Reverse-mode autodiff starts from `∂L/∂L = 1` and walks the graph *backward*, applying to each op a **VJP** (vector-Jacobian product) rule that turns its output's adjoint into contributions for its inputs. (The *Jacobian* is the matrix of every partial derivative of an op's outputs with respect to its inputs; a VJP multiplies through it without building it.) One forward and one backward pass give *every* parameter's gradient, however many there are — why reverse mode powers all of deep learning.
 
@@ -219,7 +219,7 @@ And the punchline: the emit table maps each **delta** onto the *original file's 
 
 ### Arena binding: memory planning as a compile-time problem
 
-What does `malloc` cost you on a device? Not just cycles — *unpredictability*: fragmentation, allocation failure at step 900 of 1,000. SeeAI compiles memory away: `arena_binder.cc` (`backend/allocation/`) gives every tensor a fixed byte offset in one **arena**, sized at compile time, allocated once on the device:
+What does `malloc` cost you on a device? Not just cycles — *unpredictability*: fragmentation, allocation failure at step 900 of 1,000. SeeML compiles memory away: `arena_binder.cc` (`backend/allocation/`) gives every tensor a fixed byte offset in one **arena**, sized at compile time, allocated once on the device:
 
 ```
 [ PERSISTENT | IO | TRANSIENT ]

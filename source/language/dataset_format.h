@@ -6,7 +6,7 @@
 #include <cstdint>
 
 // =============================================================================
-// SDS — SeeAI Dataset format: the on-disk constants (S2 #148 moved them here
+// SDS — SeeML Dataset format: the on-disk constants (S2 #148 moved them here
 // from runtime/pipeline/dataset.h, so the compiler's data path can write a
 // canonical corpus with the one statement of the format the device reads).
 //

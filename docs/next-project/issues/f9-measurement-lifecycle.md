@@ -22,7 +22,7 @@ priority: P1
   was 39.5 s on a 5-step run (`f2_measure/cpu.json`: wall 41.75 s), most of
   it loading a plan that embeds 262 MB of rodata (741 MB for the f32 plan)
   and two full evaluations. `torch.compile`'s 40–54 s warm-up is the
-  counterweight the doc already names; SeeAI's own lifecycle has no
+  counterweight the doc already names; SeeML's own lifecycle has no
   number beside it.
 - **The per-column int8 fix is unmeasured on the frontier row.** Per-tensor
   int8 costs +0.10–0.14 nats of validation loss at step 0 on every model;
@@ -71,7 +71,7 @@ train-only profile, after F8's port, is committed with per-family
 shares); every package's `--report` carries a `lifecycle` object (plan
 load and validation with the source bind, dataset, training, the seconds
 inside every evaluation, merge, commit, wall) and `frontier_run.py` copies
-it into the SeeAI rows — the gate's share is 3.6–5.4 % of a 300-step
+it into the SeeML rows — the gate's share is 3.6–5.4 % of a 300-step
 update with two evaluations and would be 36–38 % under `--eval-every
 auto` (item 2); the rule that CPU decisions gate on the real-package row
 is written and the fixture's under-read explained (item 3); the

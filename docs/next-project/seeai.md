@@ -1,4 +1,4 @@
-# SeeAI — the design (2026-09-24)
+# SeeML — the design (2026-09-24)
 
 *The source of truth for the **SeeAI v1.0.0.B** milestone. The issue
 bodies in [`issues/`](issues/) (`s*.md`, `cr*.md`) carry a root cause and an
@@ -8,11 +8,11 @@ document and is referenced where the two meet.*
 
 ## §1 Mission
 
-SeeAI exists because engineers are being disconnected from the ML systems
+SeeML exists because engineers are being disconnected from the ML systems
 and fine-tuning techniques underneath them by complexity. The compiler keeps
 its three subsystems — frontend, analysis, backend — and each one prints,
 from first principles, the quantitative statistics of what it just did.
-**SeeAI == no leaky abstractions.** The functional purpose is fine-tuning an
+**SeeML == no leaky abstractions.** The functional purpose is fine-tuning an
 open-weight language model to the user's own data, on a consumer device.
 Security is applied at every layer, as in OS design: every input is assumed
 malformed or ill-intentioned, and every check the build host runs is re-run

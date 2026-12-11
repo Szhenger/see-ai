@@ -9,12 +9,12 @@ priority: P0
 ---
 ## Why
 
-Every frontier comparison SeeAI has today is either from another host
+Every frontier comparison SeeML has today is either from another host
 (`mlx_lm.lora` ~1,600 tok/s on an M4, `torch.compile` ~40% CPU MFU, the
 v1.2.4 field report) or a **floor**: `tool/frontier_exec.py price`
 interprets a plan op by op with no `mx.compile`, no `torch.compile` and no
 fusion. The 2026-09-18 Frontier Outlook therefore had to *speculate* every
-frontier cell (SmolLM-135M GPU: SeeAI 1,749 tok/s measured vs MLX-LM
+frontier cell (SmolLM-135M GPU: SeeML 1,749 tok/s measured vs MLX-LM
 2,200–3,200 guessed). The rest of this milestone (F2–F6) is priced against
 those guesses; it must be priced against measurements instead.
 
@@ -28,7 +28,7 @@ those guesses; it must be priced against measurements instead.
      the default mode (one process each — MLX latches the switch);
    - a hand-matched PyTorch LoRA loop under `torch.compile` on `cpu` and
      `mps` (inductor on MPS where it compiles; eager MPS otherwise, labelled);
-   - SeeAI `model_update` on `cpu` and `metal` from the same package.
+   - SeeML `model_update` on `cpu` and `metal` from the same package.
 2. One report per run in `seeml-bench`'s units and definitions (`tokens_per_s`,
    `it_per_s`, `step_ms` by steps-regression, `peak_rss_bytes`, train loss
    first/last, precision mode named on every row), schema-versioned; the
@@ -53,7 +53,7 @@ rotary base used to fall back to 10,000).
 
 ## Acceptance
 
-- [x] Same-host table for SmolLM-135M (r8, S=128, 512 tok/step): SeeAI
+- [x] Same-host table for SmolLM-135M (r8, S=128, 512 tok/step): SeeML
   cpu/metal, MLX-LM true-f32/all-bf16, torch.compile cpu, torch mps —
   `docs/benchmarks.md`, "The frontier row, measured (2026-09-22)" and
   "The nightly frontier row's recipe, run by hand (2026-10-15)". (MLX-LM's
@@ -64,7 +64,7 @@ rotary base used to fall back to 10,000).
   rows on GitHub's hosted Apple silicon"). `frontier_run.py synth --shape
   dec_wide` writes the checkpoint every stack loads (a seeded Llama at the
   shape, a 4,096-entry BPE tokenizer; byte-identical twice; `--hf-parity`
-  2.6e-6), and on the M5 SeeAI's f32 Metal package runs at 17,853 tok/s,
+  2.6e-6), and on the M5 SeeML's f32 Metal package runs at 17,853 tok/s,
   1.04× MLX-LM's true-f32 trainer (17,128) and 0.65× its all-bf16 one,
   every parity check passing.
 - [x] Every row names device, precision mode, library versions and host
@@ -78,10 +78,10 @@ rotary base used to fall back to 10,000).
   VM (a 3-core Apple M1 (Virtual), 7.5 GB; MLX on its paravirtual GPU),
   fetches SmolLM-135M at the pinned revision, synthesizes `dec_wide`, and
   runs both matrices with the parity checks; dispatch 41093112857 passed
-  every check (SeeAI metal 878 / 6,656 tok/s, MLX-LM bf16 1,181 / 6,249,
+  every check (SeeML metal 878 / 6,656 tok/s, MLX-LM bf16 1,181 / 6,249,
   SmolLM / dec_wide; `docs/ledger/f1-2026-10-30/hosted/`). PyTorch MPS
   cannot build its cooperative-tensor pipelines on the VM, so the hosted
-  rows are SeeAI metal / cpu, torch.compile CPU and MLX-LM, and the MPS
+  rows are SeeML metal / cpu, torch.compile CPU and MLX-LM, and the MPS
   rows stay on real hardware. The schedule runs it once the repository
   variable `SEEML_FRONTIER_NIGHTLY` is set to `true`; until then it runs
   on a `workflow_dispatch` with `frontier` set. Trend only, never a gate.

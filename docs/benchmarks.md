@@ -1,6 +1,6 @@
 # Benchmarks — The Metrics That Gate Frontier Development
 
-Is SeeAI fast? Faster than yesterday? Faster than PyTorch? You cannot answer
+Is SeeML fast? Faster than yesterday? Faster than PyTorch? You cannot answer
 any of these by eye. A step that takes 400 ms today and 410 ms tomorrow may
 be a regression, or a warmer laptop, or a noisier neighbour on a cloud
 runner. A number only answers a question when you know how it was taken.
@@ -14,7 +14,7 @@ commits and frameworks. It ends with the current results.
 These rules are normative. A number taken any other way is not a benchmark.
 
 - **Fixed seeds, fixed inputs, pinned `SEEML_THREADS`.** Every benchmark
-  is a compiled plan plus a seeded corpus. SeeAI is deterministic, so the
+  is a compiled plan plus a seeded corpus. SeeML is deterministic, so the
   median of `--repeats` runs (default 3, which the nightly uses) is tight
   enough that a delta above 3 % is signal, not noise.
 - **Medians, not means; report the machine.** Apple M-series and x86 AVX2
@@ -50,7 +50,7 @@ These rules are normative. A number taken any other way is not a benchmark.
     run `--steps-lo` steps, then `--steps-hi`, and take the slope as the
     per-step cost and the intercept as the fixed lifecycle cost, so start-up
     never pollutes the step.
-  - `frontier_run.py`'s SeeAI rows report the **runner's own step clock**:
+  - `frontier_run.py`'s SeeML rows report the **runner's own step clock**:
     the median of `runtime.measured_step_ms` over every lo, hi and quality
     run. The slope is recorded beside it as a cross-check, with a `NOTE`
     when the two differ by more than 10 %: at few repeats the slope carries
@@ -87,7 +87,7 @@ translation.
 
 | field | external standard | definition here | note |
 |---|---|---|---|
-| `tokens_per_s` (token and decoder fixtures), `samples_per_s` (feature fixtures) | MLX-LM `lora` **Tokens/sec** | loss-target rows per wall second of training | every row of a SeeAI batch is a target, so this is exactly `rows_per_s` |
+| `tokens_per_s` (token and decoder fixtures), `samples_per_s` (feature fixtures) | MLX-LM `lora` **Tokens/sec** | loss-target rows per wall second of training | every row of a SeeML batch is a target, so this is exactly `rows_per_s` |
 | `it_per_s` | MLX-LM **It/sec** | optimizer steps per second, `1000 / step_ms` | from the steps-regression slope, so lifecycle cost is excluded as MLX's warm iterations exclude it |
 | `step_ms_min` / `step_ms_max` | `llama-bench` **t/s ± σ** | spread of the per-step slope across `--repeats` | medians stay the headline; the spread says whether a delta is signal |
 | `train_loss_first` / `train_loss_last`, `trained_tokens` | MLX-LM **Train loss**, **Trained Tokens** | first and last windowed mean training loss over the sweep; rows trained | proof that the timed work was real training, not a stalled loop |
@@ -205,9 +205,9 @@ loop.
 
 **`frontier_run.py`** is the frontier harness: real `torch.compile` and
 MLX-LM LoRA runs on the same host, model, corpus, split, adapted set and
-tokens per step as SeeAI's emitted package, with the parity rules
+tokens per step as SeeML's emitted package, with the parity rules
 (records, adapted set, optimizer, precision, step-0 loss, timing) checked
-on every report. Its SeeAI rows use the runner's step clock, as above.
+on every report. Its SeeML rows use the runner's step clock, as above.
 
 ## Pricing the frontier on a plan (`tool/frontier_exec.py`)
 
@@ -311,7 +311,7 @@ work, and a rolling baseline that only a green night replaces turns that
 into a high-water trap: one fast runner sets it and every ordinary runner
 fails. So `seeml-bench` also times a frozen, single-threaded reference
 kernel — a naive f32 i-k-j product over 64 KiB matrices that shares no code
-with `runtime/executor`, so a SeeAI kernel regression cannot slow its own
+with `runtime/executor`, so a SeeML kernel regression cannot slow its own
 yardstick — before and after the fixtures, and records
 `calibration.calib_rows_per_s` (the median of both brackets), the two
 sides and their `spread`. `bench_compare.py` divides the current run's
@@ -328,7 +328,7 @@ the un-calibrated replay reproducing the red nights.
 
 ## Current results (2026-12-10)
 
-So how does SeeAI compare? Here is the latest statistical run. Read the
+So how does SeeML compare? Here is the latest statistical run. Read the
 setting before the numbers.
 
 - **What ran:** commit `4eb1138` on an Apple M5, **on battery in Low Power
@@ -337,8 +337,8 @@ setting before the numbers.
 - **Corpus:** `cat docs/*.md` **at commit `4eb1138`** — these documents as
   they stood before they were rewritten. Rewriting them changes the corpus,
   so a rerun names its commit.
-- **What a cell is:** SeeAI throughput ÷ the comparator's, in the same
-  session, with its 95 % confidence interval. Above 1, SeeAI is faster.
+- **What a cell is:** SeeML throughput ÷ the comparator's, in the same
+  session, with its 95 % confidence interval. Above 1, SeeML is faster.
 
 | | SmolLM-135M | Qwen2.5-0.5B |
 |---|---|---|
@@ -362,7 +362,7 @@ Caveats that travel with every row:
   certificate on this corpus on 2026-12-09 (relaxed-GEMM error 8.15e-3
   against the 2⁻⁷ ceiling); it was granted at 2 steps.
 - **Equal adapter work.** PyTorch trains the checkpoints' grouped-query
-  attention natively, while SeeAI repeats the key and value heads to full
+  attention natively, while SeeML repeats the key and value heads to full
   multi-head, so by default PyTorch does slightly less work. The second
   row gives PyTorch the same expanded heads.
 - **No iPhone or iPad measurement exists.**
@@ -373,16 +373,16 @@ log-ratios with a Student-t 95 % interval; the tests' p-values are
 Holm-corrected across the comparisons. For every ratio that differs from
 1, a bootstrap interval and an exact sign-flip test agree on its side.
 
-**What the numbers mean.** On the GPU, SeeAI's exact (f32) path is about
+**What the numbers mean.** On the GPU, SeeML's exact (f32) path is about
 20 % faster than compiled PyTorch on SmolLM-135M (25 % at equal work), level
 with it on Qwen2.5-0.5B, and 4 % and 10 % faster than MLX in f32. In half
-precision SeeAI is twice PyTorch's bf16 on SmolLM and 10 % ahead on Qwen,
-but about 0.8 of MLX's bf16 on both models: MLX is the one comparator SeeAI
+precision SeeML is twice PyTorch's bf16 on SmolLM and 10 % ahead on Qwen,
+but about 0.8 of MLX's bf16 on both models: MLX is the one comparator SeeML
 trails on the GPU. On
 the CPU, the exact portable kernels reach only 0.27–0.38 of compiled
 PyTorch — the largest gap — while the Accelerate path is within a few
 percent of it. On the exact GPU path, speed is not bought with different arithmetic:
-for SmolLM-135M a PyTorch twin run matches SeeAI's per-step training loss
+for SmolLM-135M a PyTorch twin run matches SeeML's per-step training loss
 within 2.5e-5 over 300 steps (Qwen was not measured; the relaxed rows use
 other arithmetic). Qwen's relaxed plans hold no certificate on that
 corpus either: they were not certified in that run.
