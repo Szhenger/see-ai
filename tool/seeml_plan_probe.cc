@@ -41,6 +41,16 @@
 // is also all the Python side times. The line (and --profile's object)
 // also carries relaxed_executions, the relaxed-kernel executions over the
 // N measured runs, so a priced number says which kernels it priced.
+// Each timed execution is one range, as the engine runs it (BeginRange /
+// EndRange over the whole program): the Metal backend fuses an adapter's
+// low-rank product into its base GEMM (F7 #138 step 4), and a range that
+// reads the source model off the device runs on its CPU sub-backend. The
+// line's fused_dispatches counts the fused pairs over the N runs. Until
+// 2026-12-11 the probe priced the unfused stream: on SmolLM-135M's exact
+// Metal plan 3 % slower than the runner (181 pairs a step fuse); a relaxed
+// plan's base GEMMs take the tensor-op path, which the fold declines, and
+// the CPU fuses nothing, so neither moved. Plain runs, --trace and
+// --profile stay unfused, since a fused pair drops a store they read.
 //
 // --profile N is Tier B's question — why did Tier A move — asked of one
 // plan: N executions (after a warm-up) with the backend flushed after every
@@ -467,24 +477,33 @@ std::string LoadProgram(const std::vector<uint8_t>& plan,
 }
 
 /// Pricing mode: one warm-up execution, then `timed` flushed executions
-/// against the same arena; one JSON line on stdout.
+/// against the same arena, each one range as the engine runs it; one JSON
+/// line on stdout.
 std::string TimeProgram(rt::ExecutorBackend& backend, const Program& program,
                         const rt::StepParams& params,
                         const std::string& section, uint64_t timed) {
   using Clock = std::chrono::steady_clock;
   std::vector<double> ms;
-  uint64_t relaxed_after_warmup = 0;
+  uint64_t relaxed_after_warmup = 0, fused_after_warmup = 0;
+  const std::span<const up::UpdateInstruction> all(program.instructions);
   for (uint64_t run = 0; run <= timed; ++run) {  // run 0 is the warm-up
     const auto t0 = Clock::now();
-    for (size_t i = 0; i < program.instructions.size(); ++i)
-      if (auto r = backend.Execute(program.instructions[i], params); !r)
+    backend.BeginRange(all, 0, all.size());
+    for (size_t i = 0; i < all.size(); ++i)
+      if (auto r = backend.Execute(all[i], params); !r) {
+        backend.EndRange();
         return "instruction " + std::to_string(i) + ": " + r.error();
-    if (auto r = backend.Flush(); !r) return "flush: " + r.error();
-    if (run)
+      }
+    auto flushed = backend.Flush();
+    backend.EndRange();
+    if (!flushed) return "flush: " + flushed.error();
+    if (run) {
       ms.push_back(
           std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-    else
+    } else {
       relaxed_after_warmup = backend.relaxed_executions();
+      fused_after_warmup = backend.fused_dispatches();
+    }
   }
   std::sort(ms.begin(), ms.end());
   const size_t n = ms.size();
@@ -492,10 +511,13 @@ std::string TimeProgram(rt::ExecutorBackend& backend, const Program& program,
       "{\"backend\": \"%s\", \"section\": \"%s\", "
       "\"executions\": %zu, \"ms_median\": %.4f, "
       "\"ms_min\": %.4f, \"ms_max\": %.4f, "
-      "\"relaxed_executions\": %" PRIu64 "}\n",
+      "\"relaxed_executions\": %" PRIu64
+      ", "
+      "\"fused_dispatches\": %" PRIu64 "}\n",
       backend.name(), section.c_str(), n,
       n % 2 ? ms[n / 2] : 0.5 * (ms[n / 2 - 1] + ms[n / 2]), ms.front(),
-      ms.back(), backend.relaxed_executions() - relaxed_after_warmup);
+      ms.back(), backend.relaxed_executions() - relaxed_after_warmup,
+      backend.fused_dispatches() - fused_after_warmup);
   return {};
 }
 
