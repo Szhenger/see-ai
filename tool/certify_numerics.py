@@ -145,7 +145,7 @@ UNIT_ROUNDOFF = 2.0 ** -24  # float32, round to nearest
 # looser ones. The flagged family's loss tolerance is F2's own acceptance
 # line (validation loss within 1e-3 relative of the exact run); 1e-4 is the
 # reduction family's, which one bf16 rounding of a GEMM's input
-# (2^-9 per element) does not meet.
+# (up to 2^-8 per element) does not meet.
 FAMILY_DEFAULTS = {
     FAMILY: {"site_rel": 1e-5, "relaxed_gemm_rel": 2.0 ** -7,
              "loss_rel": 1e-4},
@@ -163,9 +163,10 @@ FAMILY_DEFAULTS = {
 # fixtures certify at loss 1e-2), so every certificate in the ledger still
 # passes and nothing looser ever has:
 #   site_rel          1e-4 = 10x the default of both families
-#   relaxed_gemm_rel  2^-7 = the default (4x one bf16 rounding, 2^-9): the
-#                     bound is the kernel's arithmetic, not the model's,
-#                     and no certificate was ever issued above it
+#   relaxed_gemm_rel  2^-7 = the default (2x one bf16 rounding's worst
+#                     case, 2^-8; until 2026-12-11 this said 4x of 2^-9,
+#                     a unit roundoff half the true one) — no certificate
+#                     was ever issued above it
 #   loss_rel          1e-2 = 10x the flagged default (F2's 1e-3 line),
 #                     100x the reduction family's
 TOLERANCE_CEILINGS = {
@@ -187,10 +188,16 @@ MIN_EVIDENCE_STEPS = 2
 # an f32-accumulating multiply against the exact stored weight — what the
 # Metal tensor-op kernels compute. One site name for every such
 # instruction, whatever its opcode; its own tolerance, since one bf16
-# rounding is 2^-9 relative per element where the reductions above are
-# 2^-24 per term.
+# rounding is up to 2^-8 relative per element where the reductions above
+# are 2^-24 per term.
 RELAXED_GEMM_SITE = fx.RELAXED_SITE
-BF16_UNIT_ROUNDOFF = 2.0 ** -9  # bfloat16, round to nearest
+# bfloat16, round to nearest: 8 significant bits, so half an ulp is 2^-8
+# of the value at most (1 + 2^-8 + tiny rounds to 1 + 2^-7). It was 2^-9
+# until 2026-12-11, which left the any-order bound of a relaxed GEMM at
+# half its true size: on SmolLM-135M 78 of 8,380 instances measured above
+# their own "bound". The constant prices the bound and is recorded in the
+# contract; no verdict reads either, so no verdict moves.
+BF16_UNIT_ROUNDOFF = 2.0 ** -8
 
 # The opcodes whose C++ kernels reduce in float64 today — the only places a
 # relaxed family would change arithmetic (runtime/executor: attention.cc,
@@ -557,6 +564,11 @@ class LockstepExecutor(fx.Executor):
         # attention site shares its name with the eval program's exact
         # instructions, so `sites` alone cannot say a flagged one ran.
         self.flagged_measured = set()
+        # Where each site's worst error was seen — the optimizer step
+        # (fx.Executor.step, 0 before the first), section, opcode and
+        # extents — for the report line, not the certificate: a refusal
+        # then names the one instance that decided it.
+        self.worst_at = {}
 
     def execute(self, section, scalars=None, on_instruction=None):
         np = self.x.np
@@ -598,7 +610,14 @@ class LockstepExecutor(fx.Executor):
                         continue  # an all-zero output has no scale
                 else:
                     worst /= scale
-                stat["observed_rel"] = worse(stat["observed_rel"], worst)
+                was = stat["observed_rel"]
+                stat["observed_rel"] = worse(was, worst)
+                # The first instance stands until one is worse (an error
+                # of zero everywhere still names where it was measured).
+                if (stat["observed_rel"] is not was
+                        or site_name(ins) not in self.worst_at):
+                    self.worst_at[site_name(ins)] = (
+                        self.step, section, opcode, tuple(ins.out))
                 by_opcode[opcode] = worse(by_opcode[opcode], worst)
 
 
@@ -609,6 +628,17 @@ def self_digest(cert):
     body = {k: v for k, v in cert.items() if k != "digest"}
     return hashlib.sha256(json.dumps(body, sort_keys=True,
                                      separators=(",", ":")).encode()).hexdigest()
+
+
+def where_worst(at):
+    """'  (worst: train program at step 6, gemm.nt.bf16 512x576x576)' for
+    a site's worst instance as LockstepExecutor.worst_at records it; '' for
+    none."""
+    if not at:
+        return ""
+    step, section, opcode, out = at
+    when = f"{section} program" + (f" at step {step}" if step else "")
+    return f"  (worst: {when}, {opcode} {'x'.join(map(str, out))})"
 
 
 def resolve_plan(path):
@@ -759,12 +789,14 @@ def cmd_certify(args):
 
     print(f"certify_numerics: contract {family} over "
           f"{len(enforced)} enforced site(s)")
+    worst_at = arms["reference"].worst_at
     for name, stat in cert["evidence"]["sites"].items():
         print(f"certify_numerics: {name:<18} {stat['instances']:>5} "
               f"instance(s)  observed {stat['observed_rel']:.2e}  "
               f"any-order bound {stat['bound_rel']:.2e}"
               + ("" if name in enforced else
-                 "  (evidence only: no instruction runs it relaxed)"))
+                 "  (evidence only: no instruction runs it relaxed)")
+              + where_worst(worst_at.get(name)))
     print(f"certify_numerics: free run over {args.steps} step(s): loss "
           f"deviation {free_run['loss_max_rel_dev']:.2e}"
           + (f", validation {free_run['val_final_reference']:.6f} vs "

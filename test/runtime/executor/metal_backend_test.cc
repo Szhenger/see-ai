@@ -940,10 +940,10 @@ TEST(MetalBackend, RelaxedGemmsMatchCpuAtTheBf16Tolerance) {
       const std::string what =
           std::string(v.name) + " " + std::to_string(sh.m) + "x" +
           std::to_string(sh.n) + "x" + std::to_string(sh.k);
-      // One bf16 rounding of each activation: 2^-9 relative per term, so
-      // sqrt(K)-ish of that on a dot of unit products, well inside 1%.
+      // One bf16 rounding of each activation: up to 2^-8 relative per
+      // term, so sqrt(K)-ish of that on a dot of unit products.
       const double abs_floor =
-          4.0 * std::ldexp(1.0, -9) * std::sqrt(double(sh.k));
+          2.0 * std::ldexp(1.0, -8) * std::sqrt(double(sh.k));
       ExpectRangeClose(what.c_str(), *twin, c_off / 4, c_elems, 1e-2,
                        abs_floor);
       for (size_t i = 0; i < c_elems; ++i)

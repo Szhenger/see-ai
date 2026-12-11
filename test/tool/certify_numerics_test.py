@@ -896,6 +896,29 @@ class RelaxedModelTest(unittest.TestCase):
                              x.bound_rel)
         self.assertGreater(np.abs(got - exact).max(), 0.0)  # it IS relaxed
 
+    def test_the_relaxed_gemm_bound_covers_a_worst_case_bf16_rounding(self):
+        # 1 + 2^-8 + a little rounds to bfloat16's 1 + 2^-7: a relative
+        # error just under 2^-8, twice the 2^-9 the bound priced until
+        # 2026-12-11 (SmolLM-135M then measured 78 instances above their
+        # own bound).
+        a = np.full((4, 64), 1.0 + 2.0 ** -8 + 2.0 ** -20)
+        b = np.ones((64, 3))
+        x = cn.LaneBackend(8)
+        got = x.matmul(x.relax_input(a), b)
+        exact = a.astype(np.float32).astype(np.float64) @ b
+        err = np.abs(got - exact).max() / np.abs(exact).max()
+        self.assertGreater(err, 2.0 ** -9)
+        self.assertLessEqual(err, x.bound_rel)
+        self.assertEqual(cn.BF16_UNIT_ROUNDOFF, 2.0 ** -8)
+
+    def test_where_worst_names_the_deciding_instance(self):
+        self.assertEqual(cn.where_worst(None), "")
+        self.assertEqual(
+            cn.where_worst((6, "train", "gemm.nt.bf16", (512, 576, 576))),
+            "  (worst: train program at step 6, gemm.nt.bf16 512x576x576)")
+        self.assertEqual(cn.where_worst((0, "eval", "attn.fwd", (4, 8))),
+                         "  (worst: eval program, attn.fwd 4x8)")
+
     def test_lockstep_sees_cancellation_at_the_site_that_owns_it(self):
         rows, cols = 4096, 2
         big = np.tile([[3e7, 1.0], [-3e7, 1.0]], (rows // 2, 1))
@@ -908,6 +931,10 @@ class RelaxedModelTest(unittest.TestCase):
         ex.mem.stage(0, big.astype("<f4").tobytes())
         ex.execute("train")
         self.assertEqual(sorted(ex.sites), ["reduce.rows"])  # fill: no site
+        # The instance that set the site's worst error, for the report line
+        # (no optimizer step has run: the executor's step is 0).
+        self.assertEqual(ex.worst_at["reduce.rows"],
+                         (0, "train", fx.OPCODES[10], (rows, cols, 0)))
         stat = ex.sites["reduce.rows"]
         self.assertLessEqual(stat["observed_rel"], stat["bound_rel"])
         self.assertGreater(stat["bound_rel"], 1.0)  # vacuous: refuse-worthy
