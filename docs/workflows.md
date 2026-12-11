@@ -1,6 +1,6 @@
 # Workflows — An Introduction from First Principles
 
-*This is SeeAI's continuous integration. Let's take it from the top.*
+*This is SeeML's continuous integration. Let's take it from the top.*
 
 You've just changed some code. It compiles on your machine; the tests pass
 on your machine. Someone merges it, and three days later a teammate on
@@ -19,7 +19,7 @@ forget. The idea of this document is one sentence:
 
 ## Part 0 — What problem are we actually solving?
 
-SeeAI makes three promises:
+SeeML makes three promises:
 
 1. **Correctness** — a compiled update plan does what the math says: the
    gradients match calculus, the bounds checks hold against hostile
@@ -44,7 +44,7 @@ GitHub Actions, and its programs are called **workflows**.
 
 A workflow is a YAML file in `.github/workflows/`. When an **event**
 happens — a pull request is opened, `main` is pushed, a scheduled time
-arrives — GitHub runs it. SeeAI has three:
+arrives — GitHub runs it. SeeML has three:
 
 ```
 .github/workflows/
@@ -185,7 +185,7 @@ More steps run code no other check would:
 Build once, then run **every suite three times**, at `SEEML_THREADS=1`,
 `=3` and `=8`, reporting every failure at every width.
 
-Parallel work in SeeAI is chunked by *problem shape*, never by thread
+Parallel work in SeeML is chunked by *problem shape*, never by thread
 count ([runtime.md](runtime.md)), so results must be bitwise identical at
 any width. Many tests assert exactly that, but an assertion can only test
 the configuration its program ran in. This job supplies three: serial
@@ -213,7 +213,7 @@ to every test — exactly what UBSan turns red.
 Every test you write is an input you thought of, but the loaders parse
 *files*, which come from outside. A **fuzzer** generates inputs by
 mutation, guided by coverage: it keeps the inputs that reached new
-branches and mutates those. SeeAI's harness (`test/fuzz/binary_formats.cc`)
+branches and mutates those. SeeML's harness (`test/fuzz/binary_formats.cc`)
 has nine arms over every reader of outside bytes — model, plan (re-sealed,
 and as sealed), dataset, tokenizer section and text, recipe, export report
 — and the compiler, with what they accept compiled and executed. The
@@ -243,7 +243,7 @@ under libFuzzer's name for the finding (`crash-`, `timeout-`, `oom-`,
 
 ### 3.5 `e2e-package` — the product contract, literally
 
-SeeAI's product is a package that must build and run **with no access to
+SeeML's product is a package that must build and run **with no access to
 this repository** (the vendoring contract, [runtime.md](runtime.md)). This
 job performs the user journey for real:
 
@@ -351,7 +351,7 @@ dispatch re-seeds only the host it lands on, and every other CPU model
 fails on the night it rotates in.
 
 **`frontier`** runs `tool/frontier_run.py` on GitHub's hosted Apple-silicon
-runner: SeeAI against torch.compile and MLX-LM on SmolLM-135M and the
+runner: SeeML against torch.compile and MLX-LM on SmolLM-135M and the
 synthesized `dec_wide`. It is hosted because the repository is public, and
 a self-hosted runner would run whatever a fork's pull request brings. It
 runs on a dispatch with the `frontier` input, and nightly while the

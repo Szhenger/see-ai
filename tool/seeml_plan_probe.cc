@@ -65,7 +65,7 @@
 // (tool/frontier_exec.py's diff, price and profile, which
 // tool/certify_numerics.py verifies against) run a relaxed plan before a
 // certificate can exist. The generated runner has no such flag.
-// Strict arguments, as in every SeeAI tool: exit 2 for a bad command line,
+// Strict arguments, as in every SeeML tool: exit 2 for a bad command line,
 // 1 for a bad input.
 //
 // Paths. This is a build-host tool run with its invoker's own privileges,
@@ -602,7 +602,7 @@ std::string RunProgram(rt::ExecutorBackend& backend, const Program& program,
 }  // namespace
 
 int main(int argc, char** argv) {
-  // --version short-circuits, as in every SeeAI tool.
+  // --version short-circuits, as in every SeeML tool.
   for (int i = 1; i < argc; ++i)
     if (std::strcmp(argv[i], "--version") == 0) {
       std::printf("seeml-plan-probe %s\n", up::kSeemlVersion);

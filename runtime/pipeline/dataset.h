@@ -11,7 +11,7 @@
 #include "source/language/dataset_format.h"
 
 // =============================================================================
-// SDS — SeeAI Dataset format: fixed-shape samples for the AOT training loop.
+// SDS — SeeML Dataset format: fixed-shape samples for the AOT training loop.
 //
 // The on-disk layout (versions 1, 2 and 3: the 40-byte header, the v3
 // tail — tokenizer identity, flags, reserved words — and the two record

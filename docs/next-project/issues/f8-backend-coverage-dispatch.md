@@ -60,7 +60,7 @@ question the roadmap does not ask.
    and step 1 removes the only mid-step flush of a SmolLM-shaped step.
 
 Step 2's number decides whether the backend gains a **scheduling** phase
-(SeeAI S6): a directory that orders instructions before allocation if the
+(S6, #152): a directory that orders instructions before allocation if the
 time outside kernels is real, a function inside selection if it is not.
 
 ## Status 2026-10-15

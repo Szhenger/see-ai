@@ -1,8 +1,8 @@
-# Using SeeAI
+# Using SeeML
 
 ## The Shape of the Workflow
 
-How do you fine-tune a model on a phone without shipping PyTorch to it? You do the hard part *ahead of time*. SeeAI grafts LoRA adapters onto a frozen model, synthesizes the backward pass and the optimizer as a fixed instruction stream bound to a pre-planned arena, and hands the device a zero-dependency VM that executes it. One `.seeu` plan is one complete update: gated, resumable, committed atomically.
+How do you fine-tune a model on a phone without shipping PyTorch to it? You do the hard part *ahead of time*. SeeML grafts LoRA adapters onto a frozen model, synthesizes the backward pass and the optimizer as a fixed instruction stream bound to a pre-planned arena, and hands the device a zero-dependency VM that executes it. One `.seeu` plan is one complete update: gated, resumable, committed atomically.
 
 The workflow has three steps on two machines:
 
@@ -53,9 +53,9 @@ python3 tool/export_model.py --hf <model_dir> smollm.smf --seq-len 128 \
   --text-corpus docs.txt docs.sds --hf-parity
 ```
 
-The walk transposes every Linear, repeats grouped-query k/v heads (the format has no KV heads yet), and permutes q/k features from rotate-half RoPE pairs `(c, c + d/2)` to SeeAI's interleaved `(2c, 2c+1)` — exact, since both sides of the dot product are permuted alike. It carries `rope_theta` and `rms_norm_eps` (SMF v6), adds Qwen2's q/k/v biases, and ties `w_head` to the embedding when the checkpoint does. It refuses a non-SwiGLU block, `rope_scaling`, MLP biases, and a `--seq-len` past `max_position_embeddings`. `--allow-eps-drift` is accepted for old scripts and ignored.
+The walk transposes every Linear, repeats grouped-query k/v heads (the format has no KV heads yet), and permutes q/k features from rotate-half RoPE pairs `(c, c + d/2)` to SeeML's interleaved `(2c, 2c+1)` — exact, since both sides of the dot product are permuted alike. It carries `rope_theta` and `rms_norm_eps` (SMF v6), adds Qwen2's q/k/v biases, and ties `w_head` to the embedding when the checkpoint does. It refuses a non-SwiGLU block, `rope_scaling`, MLP biases, and a `--seq-len` past `max_position_embeddings`. `--allow-eps-drift` is accepted for old scripts and ignored.
 
-**The tokenizer travels with the model (SMF v7).** The import writes `tokenizer.json` into the SMF as a *tokenizer section*, so the compiler and the device turn raw text into this model's ids with no Python. The core implements byte-level BPE with the GPT-2 split pattern (SmolLM, SmolLM2, GPT-2-class checkpoints); a tokenizer that needs anything else — a normalizer, an explicit split regex, byte fallback, a non-BPE model, a stored `truncation` or `padding` — is refused by name (exit 2). Qwen2's is one (its `NFC` normalizer is named first), so a `qwen2` checkpoint imports only with `--no-tokenizer`: the weights alone, for pre-tokenized corpora. Three tier-2 extras are optional. `--text-corpus TEXT OUT_SDS` tokenizes a UTF-8 file into `S + 1`-token records (needs `tokenizers`), always the whole text, stamped with the section's hash (SDS v3) so the plan and the device refuse another tokenizer's ids. `--tokenizer-parity` runs the core's encoder (`build/seeml-tokenize`) and `tokenizers` over `test/fixtures/tokenizer/adversarial.txt` and withdraws the export on the first id that differs. `--hf-parity` compares a NumPy forward with SeeAI's semantics against `transformers` (needs torch); a max logit delta above `1e-3 × (1 + max |logits|)` is a wrong conversion, and the export is withdrawn (exit 2). `seeml-tokenize model.smf --info` prints the section's summary, hash and document separator; `seeml-tokenize model.smf text.txt` prints the ids.
+**The tokenizer travels with the model (SMF v7).** The import writes `tokenizer.json` into the SMF as a *tokenizer section*, so the compiler and the device turn raw text into this model's ids with no Python. The core implements byte-level BPE with the GPT-2 split pattern (SmolLM, SmolLM2, GPT-2-class checkpoints); a tokenizer that needs anything else — a normalizer, an explicit split regex, byte fallback, a non-BPE model, a stored `truncation` or `padding` — is refused by name (exit 2). Qwen2's is one (its `NFC` normalizer is named first), so a `qwen2` checkpoint imports only with `--no-tokenizer`: the weights alone, for pre-tokenized corpora. Three tier-2 extras are optional. `--text-corpus TEXT OUT_SDS` tokenizes a UTF-8 file into `S + 1`-token records (needs `tokenizers`), always the whole text, stamped with the section's hash (SDS v3) so the plan and the device refuse another tokenizer's ids. `--tokenizer-parity` runs the core's encoder (`build/seeml-tokenize`) and `tokenizers` over `test/fixtures/tokenizer/adversarial.txt` and withdraws the export on the first id that differs. `--hf-parity` compares a NumPy forward with SeeML's semantics against `transformers` (needs torch); a max logit delta above `1e-3 × (1 + max |logits|)` is a wrong conversion, and the export is withdrawn (exit 2). `seeml-tokenize model.smf --info` prints the section's summary, hash and document separator; `seeml-tokenize model.smf text.txt` prints the ids.
 
 **The export is verified, not trusted.** Beside the SMF the import writes `<model>.smf.export.json`: the file's ContentHash64, the section's hash, and the parity checks run. The compiler holds both hashes to the model it loaded and records the report in the plan (`identity.export_report_hash` in `--report`). A model with a tokenizer section is **refused without its report**, and a report describing other bytes is refused wherever it is found: keep the two files together. The runner writes `<out>.export.json` beside the committed model, so a second fine-tune compiles from it.
 
@@ -74,7 +74,7 @@ seeml-update-compile \
   --steps 1000 --report pkg/report.json --build
 ```
 
-Shapes are compile-time facts in SeeAI, so most of what a framework decides at run time is decided here and baked into the plan. Each section explains one idea, then lists its flags, defaults and the plan versions they need. The parser is strict: an unknown, repeated or inapplicable flag, a missing value or trailing garbage is an error, never a silent default.
+Shapes are compile-time facts in SeeML, so most of what a framework decides at run time is decided here and baked into the plan. Each section explains one idea, then lists its flags, defaults and the plan versions they need. The parser is strict: an unknown, repeated or inapplicable flag, a missing value or trailing garbage is an error, never a silent default.
 
 ### Inputs, outputs and diagnostics
 
@@ -367,7 +367,7 @@ What makes the width safe to turn: on the CPU, parallel execution is **bitwise-d
 
 ## Development
 
-Working on SeeAI itself:
+Working on SeeML itself:
 
 ```bash
 cmake -S . -B build && cmake --build build -j && ctest --test-dir build

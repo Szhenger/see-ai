@@ -28,7 +28,7 @@ The classic-linked 2.72 GB image is based at `0x100000000` and runs past
 `0x180000000`, where dyld maps the shared cache (`dyld cache '(null)' not
 loaded: syscall to map cache into shared region failed`, then every framework
 "not loaded"). `-image_base` does not help: arm64 executables must be PIE,
-so the base is the kernel's. The f32 SeeAI control for Qwen2.5-0.5B therefore
+so the base is the kernel's. The f32 SeeML control for Qwen2.5-0.5B therefore
 does not exist in the study, and any f32 or larger-model package will hit the
 same wall. Design: [`docs/next-project/seeai.md`](https://github.com/Szhenger/see-ml/blob/main/docs/next-project/seeai.md)
 §5, the **packaging** row ("embedded plan, generated main, vendored runtime").

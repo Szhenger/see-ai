@@ -9,7 +9,7 @@
 #include "runtime/storage/durable_io.h"
 
 // =============================================================================
-// SEKP — the SeeAI checkpoint container.
+// SEKP — the SeeML checkpoint container.
 //
 // A checkpoint is the arena's persistent segment (LoRA adapters + optimizer
 // moments) plus the training step, hash-bound to the exact plan that laid the

@@ -1,7 +1,7 @@
 # Roadmap — what is next
 
 A roadmap is a promise about order: which problem comes first, and why. This
-one is short on purpose. What SeeAI does today is in the other documents;
+one is short on purpose. What SeeML does today is in the other documents;
 how it got here, project by project — operator fusion, the memory machinery,
 transformer coverage, the Metal backend, and the phases code comments still
 cite by name ("Project 5", "2a", "Phase 1b") — is frozen verbatim in

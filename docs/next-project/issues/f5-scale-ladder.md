@@ -14,10 +14,10 @@ CPU #105). The arena doctrine — one allocation, refused compiles instead
 of OOM — is the property that should beat frontier frameworks as models
 grow on a fixed-memory device, and it has never been exercised past 135M.
 At 135M on the M5 (2026-09-22) MLX-LM peaks at 1.34 GB in the Metal
-allocator with 1.01 GB resident, while SeeAI's whole footprint is 1.89 GB
+allocator with 1.01 GB resident, while SeeML's whole footprint is 1.89 GB
 resident (arena, plan and Metal buffers are one shared allocation) — two
 quantities, to be compared like against like in this ladder; nothing is
-known about SeeAI's arena at 0.5B–1.5B.
+known about SeeML's arena at 0.5B–1.5B.
 
 ## Design
 
@@ -47,7 +47,7 @@ Root cause 4, *memory planning* — the arena at each rung, measured
 
 At 135M ≈1.2–1.5 GB of the arena is activations and adjoints for 512
 tokens; a linear extrapolation puts 1.5B past 12 GB, a refused compile on
-a 16 GB device. Like against like at 135M SeeAI is *below* the frameworks
+a 16 GB device. Like against like at 135M SeeML is *below* the frameworks
 in device memory (MLX-LM f32 allocator peak 2.11 GB, PyTorch MPS device
 peak 2.4–2.6 GB), so this is a scaling problem, not a parity problem.
 Executable order: first the compile report's persistent / IO / transient

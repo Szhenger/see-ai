@@ -1,10 +1,10 @@
-# The SeeAI Update Runtime
+# The SeeML Update Runtime
 
 ## A virtual machine, of all things
 
 Think back to how a CPU works: fetch an instruction, decode it, execute it, repeat. Nothing says the "machine" must be hardware. A program that loops over instructions and dispatches on an opcode is a **virtual machine**, and you've used dozens without noticing — the Python interpreter is one, the JVM is another.
 
-SeeAI's runtime (`runtime/`) is a virtual machine whose instruction set happens to be *training*. It is the zero-dependency half of the product: the code vendored into every emitted package and executed on the device. No framework, no graph library — the compiler ([compiler.md](compiler.md)) already decided everything. What remains is deliberately boring: one pre-planned arena, one thread pool, four fixed instruction streams, and a dispatch loop.
+SeeML's runtime (`runtime/`) is a virtual machine whose instruction set happens to be *training*. It is the zero-dependency half of the product: the code vendored into every emitted package and executed on the device. No framework, no graph library — the compiler ([compiler.md](compiler.md)) already decided everything. What remains is deliberately boring: one pre-planned arena, one thread pool, four fixed instruction streams, and a dispatch loop.
 
 But "boring" has to be *earned*. The runtime's real job, beyond executing, is refusing to execute anything it cannot first prove safe. Keep that lens as we go. The sections follow the directories of `runtime/` ([its README](../runtime/README.md) has the map); the runner's flags and exit codes are in [usage.md](usage.md).
 
@@ -64,7 +64,7 @@ The cosine spans the **run's horizon**, not the plan's compile-time budget: a fr
 
 ### The gate: no improvement, no change
 
-Would you install a software update that made your phone worse? Neither would SeeAI. With a validation split, the engine runs the **eval program** — the compiler's snapshot of the adapted forward pass and loss, taken *before* autodiff touched the graph — over the held-out set before training and after, on the identical samples. The update is accepted only if `val_final < val_initial`, strictly. Three refinements keep the comparison honest (`runtime/gating/`).
+Would you install a software update that made your phone worse? Neither would SeeML. With a validation split, the engine runs the **eval program** — the compiler's snapshot of the adapted forward pass and loss, taken *before* autodiff touched the graph — over the held-out set before training and after, on the identical samples. The update is accepted only if `val_final < val_initial`, strictly. Three refinements keep the comparison honest (`runtime/gating/`).
 
 **The best state, not the last.** On a small corpus the held-out loss often bottoms out early and climbs. So the engine also evaluates every `eval_every` steps (the runner's default: a tenth of the run) and keeps a copy of the persistent segment at the best loss seen, the source model's own score being the bar to beat. Merge and commit ship that copy. The eval program writes transients only, and the train program writes every transient it reads, so no training bit changes. `--patience K` stops after K evaluations without a new best; `eval_every = 0` evaluates before and after only and commits the last state.
 
@@ -111,7 +111,7 @@ Determinism is **per backend**: each is bitwise-reproducible against itself; CPU
 
 ### Determinism: same bits, any thread count
 
-Floating-point addition is not associative: `(a + b) + c` and `a + (b + c)` can differ in the last bit. Split a sum across threads, combine "whenever threads finish," and the result depends on scheduling. SeeAI forbids this with one policy (`kernel_policy.h` + `source/parallel/`):
+Floating-point addition is not associative: `(a + b) + c` and `a + (b + c)` can differ in the last bit. Split a sum across threads, combine "whenever threads finish," and the result depends on scheduling. SeeML forbids this with one policy (`kernel_policy.h` + `source/parallel/`):
 
 - Chunk boundaries are a **pure function of the problem shape**: grain `g = max(caller_grain, ceil(n/256))`, chunk `c` covering `[c·g, min((c+1)·g, n))`. The thread count appears nowhere; 256 is the fixed chunk ceiling (`kMaxParallelChunks`).
 - Each chunk writes only its own output slice or partial slot — one writer per element, so no data races.
@@ -193,7 +193,7 @@ Diagnostic environment switches: `SEEML_METAL_PROFILE=1` (one command buffer per
 
 The SDS container is fully validated before the first sample is served. Before training, the feeder contract holds the corpus to the plan: the geometry matches the batch, class labels index inside the narrowest softmax, token ids inside the narrowest embedding table — corrupt data can't index out of bounds mid-training.
 
-How do you shuffle *reproducibly, on every platform*? Not with `std::shuffle` — the standard doesn't pin its algorithms across implementations. SeeAI uses two classical pieces:
+How do you shuffle *reproducibly, on every platform*? Not with `std::shuffle` — the standard doesn't pin its algorithms across implementations. SeeML uses two classical pieces:
 
 - **SplitMix64**, a tiny PRNG (*pseudorandom number generator*) with a fully specified, platform-independent output sequence.
 - **Fisher–Yates**: for `i` from n−1 down to 1, swap element `i` with a random element in `[0, i]`. One pass, every permutation equally likely.

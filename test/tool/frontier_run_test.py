@@ -2,7 +2,7 @@
 
 What is held here without a framework or a checkpoint (tier 0 / 1):
   * the adapted-set rule: the adapter parameter count every row must show,
-    for the frameworks and for SeeAI (whose k/v repeat differs), and that a
+    for the frameworks and for SeeML (whose k/v repeat differs), and that a
     wrong rank is refused loudly;
   * the parity checks: different records, different tokens per step, a
     step-0 validation loss that disagrees among the f32 / bf16 rows — each a
@@ -48,7 +48,7 @@ def a_row(system, precision, **over):
 
 class AdaptedSetTest(unittest.TestCase):
     def test_the_counts_the_2026_09_22_harness_measured(self):
-        # SmolLM-135M at r8: torch / MLX 2,840,064; SeeAI 3,024,384 (k/v
+        # SmolLM-135M at r8: torch / MLX 2,840,064; SeeML 3,024,384 (k/v
         # repeated 3 -> 9 heads). Qwen2.5-0.5B: 5,621,760 / 5,916,672.
         self.assertEqual(fr.expected_adapter_params(SMOLLM, 8), 2840064)
         self.assertEqual(fr.expected_adapter_params(SMOLLM, 8, seeml=True), 3024384)
@@ -98,7 +98,7 @@ class ParityTest(unittest.TestCase):
         self.assertEqual(fr.lora_scale(args), 2.0)
         args.scaling = "alpha_over_sqrt_r"
         self.assertAlmostEqual(fr.lora_scale(args), 16 / 8 ** 0.5)
-        # The SeeAI report prints the scale with %g: the same scale.
+        # The SeeML report prints the scale with %g: the same scale.
         torch_rs = a_row("torch.compile", "f32", config={"scale": fr.lora_scale(args)})
         seeml_rs = a_row("SeeML", "f32 math, int8 base", val_loss=[4.7024, 4.0],
                          config={"scale": 5.65685})
@@ -152,10 +152,10 @@ class RecordsTest(unittest.TestCase):
 
 
 class TwinOptionsTest(unittest.TestCase):
-    """The torch row's options for holding a SeeAI row to the same
+    """The torch row's options for holding a SeeML row to the same
     parametrization and batch order (2026-12-01): on Qwen2.5-0.5B a 0.039-nat
     gap over three batch orders did not replicate over five more, and neither
-    question it left — do SeeAI's larger k/v adapters matter, does the order —
+    question it left — do SeeML's larger k/v adapters matter, does the order —
     could be run without them."""
 
     def test_the_seeml_order_is_the_oracles_feeder(self):
@@ -264,7 +264,7 @@ class TwinOptionsTest(unittest.TestCase):
                     fr.read_seeml_adapters(np, d, bad, over.pop("seed", seed))
                 return str(e.exception)
 
-            self.assertIn("not a SeeAI checkpoint", refused(magic=1))
+            self.assertIn("not a SeeML checkpoint", refused(magic=1))
             self.assertIn("another plan", refused(plan_hash=7))
             self.assertIn("truncated payload", refused(payload=trained[:40]))
             # the layout is checked against the plan's own start image: the
@@ -279,7 +279,7 @@ class TwinOptionsTest(unittest.TestCase):
                 fr.read_seeml_adapters(np, d, ck, seed)
 
     def test_q_and_k_adapters_change_column_order_between_the_stacks(self):
-        # SeeAI stores q_proj / k_proj output features in the rotary
+        # SeeML stores q_proj / k_proj output features in the rotary
         # table's interleaved order within a head (export_model.py's
         # _rope_interleave_order). Reading a checkpoint without this put
         # l10.wq 98 % away from its twin and the next batch's f64 loss 8e-3
@@ -292,7 +292,7 @@ class TwinOptionsTest(unittest.TestCase):
         order = em._rope_interleave_order(d)
         for name in ("q_proj", "k_proj"):
             s_layout = fr.seeml_b_columns(np, name, b, d, to_seeml=True)
-            for h in range(heads):  # SeeAI column j of a head is HF column order[j]
+            for h in range(heads):  # SeeML column j of a head is HF column order[j]
                 self.assertTrue(np.array_equal(
                     s_layout[:, h * d:(h + 1) * d], b[:, h * d + order]))
             self.assertTrue(np.array_equal(

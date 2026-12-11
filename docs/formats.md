@@ -1,8 +1,8 @@
-# SeeAI Binary Formats
+# SeeML Binary Formats
 
 ## Why bytes, and how to read this document
 
-Every artifact SeeAI produces or consumes — models, corpora, plans, checkpoints — is a binary file with a fixed layout. Why binary, when JSON exists? Because these files are mostly *tensors* — millions of floats — and the device-side loader must be tiny and paranoid. A format you can parse with bounds-checked `memcpy` is a format you can *prove* things about. Three conventions apply everywhere:
+Every artifact SeeML produces or consumes — models, corpora, plans, checkpoints — is a binary file with a fixed layout. Why binary, when JSON exists? Because these files are mostly *tensors* — millions of floats — and the device-side loader must be tiny and paranoid. A format you can parse with bounds-checked `memcpy` is a format you can *prove* things about. Three conventions apply everywhere:
 
 - **Little-endian, always.** `0x31464D53` is stored least-significant byte first. Rather than swap bytes on big-endian machines, the readers refuse to compile there (`static_assert`): every target is little-endian, so byte-swapping code would be untested dead weight.
 - **No padding.** A compiler normally inserts invisible padding between struct fields. Here the file headers are `#pragma pack(1)` structs, and `SmtkHead`, `PlanMetadata` and `LedgerEntry` put every field on its natural alignment anyway, so `sizeof` is the wire size, pinned by a `static_assert`.
@@ -55,7 +55,7 @@ One rule leans on the plan's seal, and shares its caveat. *Relaxed* instructions
 
 This defends against accident: a stale, edited or mismatched certificate, or a plan swapped beside the binary or named by `--plan`. Not against an adversary: the seal is a 64-bit non-cryptographic hash, so whoever can forge a collision, or rebuild the binary, is not stopped; the device never sees the certificate; and neither certificate nor attestation is keyed — both can be written by hand.
 
-## SMF — SeeAI Model Format (`.smf`, v7)
+## SMF — SeeML Model Format (`.smf`, v7)
 
 The dependency-free model container `tool/export_model.py` produces and `seeml-update-compile` consumes (source and teacher models). It answers two questions: *what are the tensors?* and *what is the computation graph over them?*
 
@@ -117,7 +117,7 @@ special[num_special]: u32 id              split before the pattern, longest matc
 
 The fixed head, through `chat_template_len`, is 52 bytes. The core implements one family — byte-level BPE with the GPT-2 pattern, optionally after the Digits splitter, special tokens first — and both planes refuse every other construct by name: the exporter writes no normalizer, explicit `Split` pattern, byte fallback, unknown token or non-BPE model, and the reader takes no kind, pre-tokenizer or flag it does not run. The encoder is proven against the reference tokenizer at export (`tool/export_model.py --tokenizer-parity`, over `test/fixtures/tokenizer/adversarial.txt`, through `seeml-tokenize`), and the vocabulary must be the embedding table's rows and the head's width.
 
-## SDS — SeeAI Dataset (`.sds`, v3)
+## SDS — SeeML Dataset (`.sds`, v3)
 
 The corpus container — deliberately the simplest format in the family, because a dataset is just samples:
 

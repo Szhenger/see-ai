@@ -1,7 +1,7 @@
 # The Two-Plane Overhaul — the next development project
 
-*Compiled 2026-09-01 from the two audits of 2026-08-31 — the **SeeAI
-Performance Audit** (subsystem-by-subsystem, code-derived) and the **SeeAI
+*Compiled 2026-09-01 from the two audits of 2026-08-31 — the **SeeML
+Performance Audit** (subsystem-by-subsystem, code-derived) and the **SeeML
 Frontier Bridge** (architecture audit against `torch.compile` CPU fine-tuning
 and MLX-LM LoRA on Apple-Silicon GPU) — plus the Nightly #20–#23 bench-gate
 incident analysis. This document merges the deliverables of both reports into

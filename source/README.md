@@ -1,4 +1,4 @@
-# The SeeAI Source Language & Substrate
+# The SeeML Source Language & Substrate
 
 ## Why isn't this under `compiler/`?
 

@@ -1,4 +1,4 @@
-# The SeeAI formatter contract (S8, #154; STYLE.md section 1). Google style at
+# The SeeML formatter contract (S8, #154; STYLE.md section 1). Google style at
 # 80 columns, formatted with clang-format 19 — the version CI pins; other
 # versions lay some constructs out differently. Every key below either makes
 # the formatter keep what is semantic or hand-written in this tree, or pins

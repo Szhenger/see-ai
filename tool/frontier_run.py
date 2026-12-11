@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""The frontier harness (SeeAI F1, #129): real `torch.compile` and MLX-LM LoRA
+"""The frontier harness (F1, #129): real `torch.compile` and MLX-LM LoRA
 runs on the same host, model, corpus, split, adapted set and tokens per step
-as SeeAI's emitted package — the measurement the Frontier Outlook's
+as SeeML's emitted package — the measurement the Frontier Outlook's
 asterisks became on 2026-09-22 — as one tool with the parity rules pinned.
 
 Subcommands (each writes one JSON report in seeml-bench's units):
@@ -12,7 +12,7 @@ Subcommands (each writes one JSON report in seeml-bench's units):
                                              tokenizer of its vocabulary trained on
                                              TEXT: the one HF directory every stack
                                              loads for a shape that exists only as a
-                                             SeeAI fixture
+                                             SeeML fixture
   records  MODEL_DIR TEXT --seq-len S        the exact records every row trains on
   torch    --model-dir D --corpus TEXT ...    a PyTorch LoRA loop, eager or
                                              torch.compile, cpu or mps, f32 or bf16
@@ -35,16 +35,16 @@ was written down (the 2026-09-22 Frontier Harness report, §6):
      `export_model.py --text-corpus`; the tail floor(0.1 n) records held out
      — exactly `dataset.cc`. Same ids in every stack, checked by hash.
   2. Adapted set: the seven projections of every layer AND the LM head —
-     SeeAI's `--hf` importer writes the tied head as its own weight and
+     SeeML's `--hf` importer writes the tied head as its own weight and
      adapts it. Rank and the scale (--scaling, as the compiler's
      --lora-scaling: alpha / r by default, or alpha / sqrt(r)) are the
      plan's, and every row that records its scale must record the same
-     one. The adapter parameter count of every row must equal the SeeAI
-     report's up to the k/v expansion SeeAI's GQA-to-MHA repeat implies
+     one. The adapter parameter count of every row must equal the SeeML
+     report's up to the k/v expansion SeeML's GQA-to-MHA repeat implies
      (`expected_adapter_params`).
   3. Optimizer: AdamW with BIAS CORRECTION (mlx.optimizers.AdamW defaults to
      none, which triples the first update), weight decay 0.01, constant LR,
-     no clipping (SeeAI clips per tensor, so any clip breaks parity).
+     no clipping (SeeML clips per tensor, so any clip breaks parity).
   4. Precision named on every row and cast EXPLICITLY: SmolLM-135M's
      safetensors are stored F32 under a bfloat16 config, and mlx_lm loads
      what is stored; an MLX "f32" row is true f32 only under
@@ -56,7 +56,7 @@ was written down (the 2026-09-22 Frontier Harness report, §6):
      mlx_lm's own `evaluate` drops the ragged tail of the validation set, so
      the harness scores the validation set itself, over every record.
   6. Timing: torch's median step after a stated warm-up (the compile is
-     reported, not hidden); MLX's `It/sec` from its own trainer; SeeAI's
+     reported, not hidden); MLX's `It/sec` from its own trainer; SeeML's
      median of the package binary's own step clocks (the
      `runtime.measured_step_ms` of every lo, hi and quality run). The
      steps-regression slope (hi - lo and hi - quality, whole-process wall
@@ -65,7 +65,7 @@ was written down (the 2026-09-22 Frontier Harness report, §6):
      lifecycle variance (load, evaluation, commit), which is not steps. It
      is the step only for a runner that reports no clock. Threads: an
      explicit --threads, else $SEEML_THREADS, else every core — one rule
-     for the torch row (`torch.set_num_threads`) and the SeeAI row (the
+     for the torch row (`torch.set_num_threads`) and the SeeML row (the
      runner's SEEML_THREADS), and the resolved count is on the row.
 
 Tier 2 (torch / mlx / transformers / tokenizers) for the framework rows;
@@ -129,7 +129,7 @@ def records_digest(records):
 def expand_kv_heads(model):
     """Grouped-query attention -> full multi-head, in place: each key/value
     head's rows are repeated once per query head it serves, as
-    export_model.py's --hf import does (SeeAI has no grouped attention), so
+    export_model.py's --hf import does (SeeML has no grouped attention), so
     an adapter on k_proj / v_proj is hidden -> hidden here as it is there.
     The function computed is unchanged. Returns the number of projections
     replaced (0 for a model that is already multi-head)."""
@@ -165,7 +165,7 @@ def expand_kv_heads(model):
 
 
 def seeml_order(n, seed):
-    """Record indices in the order SeeAI's feeder serves `n` training
+    """Record indices in the order SeeML's feeder serves `n` training
     records under --seed: frontier_exec.py's port of the C++ shuffle (a fresh
     Fisher-Yates permutation per epoch from one splitmix64 stream), not a
     second copy of it. An endless generator."""
@@ -198,9 +198,9 @@ def seeml_adapter_index(layer, name, layers):
 
 def seeml_b_columns(np, name, b, head_dim, to_seeml):
     """An adapter's B [r, m] between this harness's column order and
-    SeeAI's. They differ for q_proj and k_proj alone: export_model.py --hf
+    SeeML's. They differ for q_proj and k_proj alone: export_model.py --hf
     stores those projections' output features in the rotary table's
-    interleaved order within each head (_rope_interleave_order: SeeAI
+    interleaved order within each head (_rope_interleave_order: SeeML
     column j of a head is the checkpoint's column order[j]). Every other
     adapter, and every A, is the same in both."""
     if name not in ("q_proj", "k_proj"):
@@ -249,7 +249,7 @@ def seeml_lora_a(np, seed, index, k, r):
 
 def read_seeml_adapters(np, package, checkpoint, lora_seed):
     """(step, [(A [k, r], B [r, m]) per adapter, the compiler's order]) from a
-    SeeAI checkpoint (SEKP) of the plan in `package` (an emitted package
+    SeeML checkpoint (SEKP) of the plan in `package` (an emitted package
     directory: update_plan.seeu and report.json).
 
     The persistent segment begins with the adapters in grafting order, each
@@ -279,7 +279,7 @@ def read_seeml_adapters(np, package, checkpoint, lora_seed):
             refuse("truncated (no SEKP header)")
         magic, version, plan_hash, step, size, _ = formats.CKPT_HEADER.unpack_from(head)
         if magic != formats.SEKP_MAGIC:
-            refuse("not a SeeAI checkpoint")
+            refuse("not a SeeML checkpoint")
         if not formats.SEKP_OLDEST_READABLE <= version <= formats.SEKP_VERSION:
             refuse(f"checkpoint version {version} is not readable")
         if plan_hash != plan.plan_hash:
@@ -375,7 +375,7 @@ def energy_fields(reading, tokens, j_per_step=None, steps=None, compute="gpu"):
 
 def sds_records_digest(path):
     """The same digest over a token corpus (SDS v2, i32 records) — how a
-    SeeAI row proves it trained on the frameworks' records. Standard
+    SeeML row proves it trained on the frameworks' records. Standard
     library only."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from seeml import formats
@@ -412,7 +412,7 @@ def hf_geometry(model_dir):
 
 def expected_adapter_params(geom, rank, seeml=False):
     """LoRA parameters r*(K + M) over the seven projections and the head.
-    SeeAI repeats grouped k/v heads to one per query head, so its k and v
+    SeeML repeats grouped k/v heads to one per query head, so its k and v
     projections are D -> D where the frameworks' are D -> D_kv."""
     d, h, kvh, ffn, v, layers = (geom["dim"], geom["heads"], geom["kv_heads"],
                                  geom["ffn"], geom["vocab"], geom["layers"])
@@ -485,7 +485,7 @@ SHAPES = {
     # The Tier A dec_wide decoder (export_model.py --demo-decoder --vocab
     # 4096 --width 512 --heads 8 --seq-len 256 --blocks 4; FFN 1024, as
     # F8's 2026-10-23 report of it shows): full multi-head attention, so
-    # no k/v repeat separates SeeAI's adapter count from the frameworks'.
+    # no k/v repeat separates SeeML's adapter count from the frameworks'.
     "dec_wide": {"vocab": 4096, "hidden": 512, "ffn": 1024, "layers": 4,
                  "heads": 8, "seq": 256},
 }
@@ -508,7 +508,7 @@ def sha256_16(path):
 def cmd_synth(args):
     """A seeded, random-init Llama checkpoint at a named shape, in the
     layout every stack loads (config.json, model.safetensors in f32,
-    tokenizer.json): parity by construction, since SeeAI imports it with
+    tokenizer.json): parity by construction, since SeeML imports it with
     `export_model.py --hf` and the frameworks load the same files. The
     tokenizer is a byte-level BPE of exactly the shape's vocabulary trained
     on TEXT, with no special tokens (rule 1: no BOS / EOS). The weights
@@ -587,7 +587,7 @@ def cmd_torch(args):
             self.base, self.scale = base, scale
             k, m = base.in_features, base.out_features
             b = torch.zeros(r, m)
-            if state is not None:  # --seeml-checkpoint: SeeAI's A and B
+            if state is not None:  # --seeml-checkpoint: SeeML's A and B
                 a_np, b_np = state[index]
                 if a_np.shape != (k, r) or b_np.shape != (r, m):
                     raise SystemExit(
@@ -684,8 +684,8 @@ def cmd_torch(args):
     val_curve = {}
     order = (seeml_order(len(train_rec), args.seed) if args.order == "seeml"
              else torch_order(len(train_rec), args.seed, args.batch))
-    # From a checkpoint the run sees the batches the SeeAI run sees next: the
-    # first loss here is SeeAI's step start_step + 1. Only the adapters come
+    # From a checkpoint the run sees the batches the SeeML run sees next: the
+    # first loss here is SeeML's step start_step + 1. Only the adapters come
     # across (not the optimizer's moments), so that first loss is the
     # comparison; later steps are a restart of AdamW.
     for _ in range(start_step * args.batch):
@@ -694,7 +694,7 @@ def cmd_torch(args):
     if dump_at and not args.dump_dir:
         raise SystemExit("frontier_run: --dump-adapters-at needs --dump-dir")
 
-    def dump(step):  # every adapter's A and B, in SeeAI's order and layout
+    def dump(step):  # every adapter's A and B, in SeeML's order and layout
         os.makedirs(args.dump_dir, exist_ok=True)
         mods = [(name, getattr(parent, name), layer.self_attn.head_dim)
                 for layer in model.model.layers
@@ -1143,7 +1143,7 @@ def parity_problems(rows, geom=None, rank=None, val0_tol=0.02):
     if len(tokens) > 1:
         problems.append(f"rows train different tokens per step: {sorted(tokens)}")
     # Rule 2's scale. A row that records none (an older report) is unknown,
-    # not a mismatch; the SeeAI report prints it to six digits (%g), so the
+    # not a mismatch; the SeeML report prints it to six digits (%g), so the
     # rows agree to a relative 1e-5.
     scales = [r["config"]["scale"] for r in rows
               if isinstance(r.get("config"), dict) and r["config"].get("scale") is not None]
@@ -1275,21 +1275,21 @@ def build_parser():
     t.add_argument("--lora-seed", type=int, default=42)
     t.add_argument("--expand-kv-heads", action="store_true",
                    help="repeat grouped key/value heads to full multi-head "
-                        "before the adapters attach, as SeeAI's importer does: "
-                        "the same k/v adapter shapes as a SeeAI row")
+                        "before the adapters attach, as SeeML's importer does: "
+                        "the same k/v adapter shapes as a SeeML row")
     t.add_argument("--lora-init", default="torch", choices=("torch", "seeml"),
                    help="adapter start values: this harness's own draw, or the "
                         "ones seeml-update-compile --lora-seed gives each adapter "
                         "(with --order seeml and --expand-kv-heads: a twin of "
-                        "the SeeAI run, to compare loss curves step by step)")
+                        "the SeeML run, to compare loss curves step by step)")
     t.add_argument("--skip-eval", action="store_true",
                    help="no validation pass before or after (the report's "
                         "val_loss is NaN): for scoring a state's next batch")
     t.add_argument("--seeml-checkpoint", default="",
-                   help="start from the adapters a SeeAI checkpoint holds (with "
+                   help="start from the adapters a SeeML checkpoint holds (with "
                         "--seeml-package and the plan's --lora-seed); with "
-                        "--order seeml the first loss is SeeAI's next step's, "
-                        "from SeeAI's own parameters")
+                        "--order seeml the first loss is SeeML's next step's, "
+                        "from SeeML's own parameters")
     t.add_argument("--seeml-package", default="",
                    help="the emitted package the checkpoint belongs to")
     t.add_argument("--dump-adapters-at", default="",
@@ -1300,7 +1300,7 @@ def build_parser():
                    help="comma-separated steps to also evaluate at, in the one "
                         "run (report: val_curve); the trajectory is unchanged")
     t.add_argument("--order", default="torch", choices=("torch", "seeml"),
-                   help="batch order: this harness's own, or the one SeeAI's "
+                   help="batch order: this harness's own, or the one SeeML's "
                         "feeder serves under the same --seed")
     t.set_defaults(fn=cmd_torch)
 

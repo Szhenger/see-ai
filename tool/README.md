@@ -1,9 +1,9 @@
-# The SeeAI Tools
+# The SeeML Tools
 
 ## The human-facing edge of the pipeline
 
 Everything else in the repository is a library. `tool/` is where a person
-actually stands: how a model *gets into* SeeAI, how the update plan is
+actually stands: how a model *gets into* SeeML, how the update plan is
 *produced*, how you *look inside* one when something seems wrong, and how a
 plan is measured and certified. Each is a thin, strict shell around the
 tree's libraries.
@@ -30,7 +30,7 @@ tool/
   frontier_exec.py         runs a .seeu on NumPy / PyTorch / MLX
   seeml_plan_probe.cc      its C++ oracle half (every write traced)
   probe_trace.h            the probe's trace format
-  frontier_run.py          torch.compile and MLX-LM beside SeeAI
+  frontier_run.py          torch.compile and MLX-LM beside SeeML
   certify_numerics.py      the certifier -> numerics_certificate.json
   gen_unicode_tables.py    regenerates source/tokenizer/unicode_tables.h
   create_next_project.sh   syncs docs/next-project/issues/ with GitHub
@@ -117,31 +117,31 @@ absent.
 
 **`frontier_run.py`** is the frontier harness: `torch.compile` (eager or
 compiled, CPU or MPS, f32 or bf16) and MLX-LM LoRA (bf16 or true f32) on the
-host, model, records, split, adapted set and tokens per step of a SeeAI
+host, model, records, split, adapted set and tokens per step of a SeeML
 package. Each row is a JSON in `seeml-bench`'s units, with validation loss
 and accuracy before and after, peak memory, warm-up and `energy` (joules per
-step and token, or `unavailable` with the reason). A SeeAI row's `step_ms`
+step and token, or `unavailable` with the reason). A SeeML row's `step_ms`
 is the median of the runner's own step clocks, the steps-regression slope
-beside it (`step_ms_slope`). The torch and SeeAI rows take `--threads`,
+beside it (`step_ms_slope`). The torch and SeeML rows take `--threads`,
 else `$SEEML_THREADS`, else every core. `matrix` runs rows serially, then
 checks parity (rules: the module docstring): records by hash, tokens per
 step, the adapter parameter count (a wrong rank refused by name), and the
 step-0 validation loss the f32 / bf16 rows share — a row with no finite one
 is refused by name, a `--skip-eval` row excluded with a NOTE.
 `synth --shape dec_wide --corpus TEXT --out DIR` writes a seeded Llama, with
-a BPE tokenizer trained on TEXT, for a shape that exists only as a SeeAI
+a BPE tokenizer trained on TEXT, for a shape that exists only as a SeeML
 fixture.
 
-A `torch` row can be a **twin** of a SeeAI run, its per-step loss laid
+A `torch` row can be a **twin** of a SeeML run, its per-step loss laid
 beside the runner's `--loss-log` until arithmetic, not setup, parts them
 (options all off by default): `--expand-kv-heads` (multi-head k/v, as `--hf`
-makes them), `--order seeml` (SeeAI's batch order for `--seed`),
+makes them), `--order seeml` (SeeML's batch order for `--seed`),
 `--lora-init seeml` (the `--lora-seed` starts, bit for bit), `--eval-at
 100,200` (`val_curve` in one run). `--seeml-checkpoint FILE --seeml-package
-DIR` starts from a SeeAI checkpoint's adapters, checked against the plan's
+DIR` starts from a SeeML checkpoint's adapters, checked against the plan's
 start image (`seeml_b_columns`: q and k change column order); `--dtype f64
 --device cpu --skip-eval --steps 1` scores a batch in reference arithmetic;
-`--dump-adapters-at` writes the row's adapters in SeeAI's layout. Tier 2
+`--dump-adapters-at` writes the row's adapters in SeeML's layout. Tier 2
 for the framework rows and `synth`; `seeml` and `check` are standard
 library.
 
