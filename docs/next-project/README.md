@@ -170,7 +170,7 @@ What the file owns, and what it does not:
   prose; an acceptance line the measurement shows unreachable is kept,
   marked superseded, and the line that replaces it follows it.
 
-Then it creates or reuses the **“SeeAI Two-Plane Overhaul”** GitHub
+Then it creates or reuses the **“SeeAI Two-Plane Overhaul”** GitHub (the board keeps its original name)
 Project with `Plane` / `Origin` / `Priority` fields — their option sets
 are the union of what the bodies and the roadmap rows name; an option an
 existing field lacks is appended through the GraphQL field mutation
