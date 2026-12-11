@@ -896,6 +896,69 @@ class RelaxedModelTest(unittest.TestCase):
                              x.bound_rel)
         self.assertGreater(np.abs(got - exact).max(), 0.0)  # it IS relaxed
 
+    def test_the_relaxed_gemm_bound_covers_a_worst_case_bf16_rounding(self):
+        # 1 + 2^-8 + a little rounds to bfloat16's 1 + 2^-7: a relative
+        # error just under 2^-8, twice the 2^-9 the bound priced until
+        # 2026-12-11 (SmolLM-135M then measured 78 instances above their
+        # own bound).
+        a = np.full((4, 64), 1.0 + 2.0 ** -8 + 2.0 ** -20)
+        b = np.ones((64, 3))
+        x = cn.LaneBackend(8)
+        got = x.matmul(x.relax_input(a), b)
+        exact = a.astype(np.float32).astype(np.float64) @ b
+        err = np.abs(got - exact).max() / np.abs(exact).max()
+        self.assertGreater(err, 2.0 ** -9)
+        self.assertLessEqual(err, x.bound_rel)
+        self.assertEqual(cn.BF16_UNIT_ROUNDOFF, 2.0 ** -8)
+
+    def test_where_worst_names_the_deciding_instance(self):
+        self.assertEqual(cn.where_worst(None), "")
+        self.assertEqual(
+            cn.where_worst((6, "train", 41, "gemm.nt.bf16", (512, 576, 576))),
+            "  (worst: train program instruction 41 at step 6, gemm.nt.bf16 "
+            "512x576x576)")
+        # A site other than the relaxed GEMM's has no extents to print: its
+        # out words are packed geometry, references or threshold bits.
+        self.assertEqual(
+            cn.where_worst((0, "eval", 3, "attn.fwd.tiled", None)),
+            "  (worst: eval program instruction 3, attn.fwd.tiled)")
+
+    def test_the_worst_instance_is_the_first_of_the_worst_errors(self):
+        # reduce.rows over three inputs: one the float32 lanes sum exactly
+        # (ones), one they round (normals), and one holding a NaN. The
+        # first instance stands until a worse one; an equal or smaller
+        # error does not move it, and nothing moves it past a NaN.
+        rows, cols = 4096, 2
+        span = 4 * rows * cols
+        exact = np.ones((rows, cols))
+        rounds = np.random.default_rng(4).standard_normal((rows, cols))
+        nan = np.ones((rows, cols))
+        nan[5, 1] = np.nan
+        sums = 3 * span
+
+        def reduce(src, slot):
+            return (10, 0, (src * span, sums + 16 * slot, N, N),
+                    (rows, cols, 0))
+
+        def worst_index(order):
+            plan = fx.Plan(fixtures.assemble(
+                sums + 16 * len(order),
+                train=[reduce(src, slot) for slot, src in enumerate(order)]))
+            ex = cn.LockstepExecutor(plan, 8)
+            ex.mem.stage(0, np.concatenate([exact, rounds, nan]).astype(
+                "<f4").tobytes())
+            ex.execute("train")
+            stat = ex.sites["reduce.rows"]
+            self.assertEqual(stat["instances"], len(order))
+            # every input but the ones errs (a NaN is not zero)
+            self.assertEqual(stat["observed_rel"] != 0.0, any(order))
+            return ex.worst_at["reduce.rows"][2]
+
+        self.assertEqual(worst_index([0, 0]), 0)        # zero everywhere
+        self.assertEqual(worst_index([0, 1, 1, 0]), 1)  # worse, then equal
+        self.assertEqual(worst_index([1, 2, 1]), 1)     # a NaN is worse
+        self.assertEqual(worst_index([2, 1]), 0)        # and stays
+
     def test_lockstep_sees_cancellation_at_the_site_that_owns_it(self):
         rows, cols = 4096, 2
         big = np.tile([[3e7, 1.0], [-3e7, 1.0]], (rows // 2, 1))
@@ -908,6 +971,11 @@ class RelaxedModelTest(unittest.TestCase):
         ex.mem.stage(0, big.astype("<f4").tobytes())
         ex.execute("train")
         self.assertEqual(sorted(ex.sites), ["reduce.rows"])  # fill: no site
+        # The instance that set the site's worst error, for the report line
+        # (no optimizer step has run: the executor's step is 0), without
+        # extents: only a relaxed GEMM's out words are M, N and K.
+        self.assertEqual(ex.worst_at["reduce.rows"],
+                         (0, "train", 0, fx.OPCODES[10], None))
         stat = ex.sites["reduce.rows"]
         self.assertLessEqual(stat["observed_rel"], stat["bound_rel"])
         self.assertGreater(stat["bound_rel"], 1.0)  # vacuous: refuse-worthy
@@ -1512,6 +1580,15 @@ class CertifyPlansTest(unittest.TestCase):
                                "--steps", "4", "--val-fraction", "0.25",
                                "--max-loss-deviation", "1e-2"])
         self.assertEqual(status, 0, log)
+        # Each site line names its worst instruction; only the relaxed
+        # GEMM's carries extents (an attention instruction's out words are
+        # packed geometry and references, not M, N and K).
+        self.assertRegex(log, r"gemm\.relaxed .*\(worst: train program "
+                              r"instruction \d+ at step [1-4], gemm\.\S+ "
+                              r"\d+x\d+x\d+\)\n")
+        self.assertRegex(log, r"attn\.dk\.tiled .*\(worst: train program "
+                              r"instruction \d+ at step [1-4], "
+                              r"attn\.dk\.tiled\)\n")
         with open(os.path.join(pkg, cn.CERT_FILE)) as f:
             cert = json.load(f)
         self.assertEqual(cert["contract"]["family"], cn.FLAGGED_FAMILY)
