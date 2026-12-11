@@ -535,6 +535,16 @@ class SeemlRowTest(unittest.TestCase):
         with open(rep) as f, open(log) as seen:
             return json.load(f), out.getvalue(), set(seen.read().split())
 
+    def test_a_metal_row_carries_its_gpu_clock_and_each_run_its_own(self):
+        # tool/seeml/gpu_state.py: each run's reading, and the row's merged
+        # one; unavailable with a reason where IOReport is (a Linux runner).
+        row, _, _ = self.row()
+        self.assertEqual(len(row["runs"]), 3)
+        for r in row["runs"]:
+            self.assertIn("available", r["gpu_state"])
+        self.assertEqual(row["gpu_state"]["runs"], 3)
+        self.assertIn("available", row["gpu_state"])
+
     def test_an_explicit_threads_wins_and_the_environment_is_the_default(self):
         os.environ["SEEML_THREADS"] = "3"
         row, _, seen = self.row()
