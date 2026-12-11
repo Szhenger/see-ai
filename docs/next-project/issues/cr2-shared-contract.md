@@ -3,7 +3,7 @@ title: "SeeAI CR2: one contract function in source/ — the compiler's topology,
 number: 143
 labels: bug,correctness,core-plane,python-plane
 plane: Core plane
-milestone: SeeAI v1.0.0.B
+milestone: SeeML v1.0.0.B
 priority: P0
 ---
 ## Root cause

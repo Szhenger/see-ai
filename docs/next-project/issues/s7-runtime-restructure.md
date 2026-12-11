@@ -3,7 +3,7 @@ title: "SeeAI S7: runtime restructure — loader, gating, profiler and host spli
 number: 153
 labels: enhancement,core-plane,design
 plane: Core plane
-milestone: SeeAI v1.0.0.B
+milestone: SeeML v1.0.0.B
 priority: P1
 ---
 ## Root cause

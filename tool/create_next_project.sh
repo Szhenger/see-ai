@@ -52,9 +52,9 @@ case "${1:-}" in
 esac
 [ $# -le 1 ] || usage
 
-REPO="Szhenger/see-ai"  # renamed from see-ml on GitHub; the board item URLs carry the new slug
+REPO="Szhenger/see-ml"  # the board item URLs carry this slug
 OWNER="Szhenger"
-PROJECT_TITLE="SeeAI Two-Plane Overhaul"
+PROJECT_TITLE="SeeAI Two-Plane Overhaul"  # the board keeps its SeeAI title; matched exactly
 ISSUE_DIR="$(cd "$(dirname "$0")/../docs/next-project/issues" && pwd)"
 
 # Existing roadmap issues to pull onto the board: number|Plane|Origin|Priority
@@ -79,7 +79,7 @@ LABEL_TABLE="
 python-plane|3572A5|Build-host Python subsystem (the frontier plane)
 core-plane|0E4D64|Deterministic C++ core (device plane)
 doctrine|B34A2E|Touches a doctrinal guarantee; product decision required
-frontier-parity|5319E7|Parity with the training frontier (torch.compile, MLX-LM): SeeAI F1-F9
+frontier-parity|5319E7|Parity with the training frontier (torch.compile, MLX-LM): SeeML F1-F9
 "
 
 for bin in gh jq; do

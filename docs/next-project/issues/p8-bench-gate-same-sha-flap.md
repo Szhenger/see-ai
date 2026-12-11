@@ -4,7 +4,7 @@ number: 165
 labels: bug,testing,python-plane
 plane: Python plane
 origin: Nightly eval
-milestone: SeeAI v1.0.0.B
+milestone: SeeML v1.0.0.B
 priority: P1
 ---
 ## What the nightly gate recorded

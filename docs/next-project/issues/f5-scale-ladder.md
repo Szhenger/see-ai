@@ -4,7 +4,7 @@ number: 133
 labels: enhancement,core-plane,frontier-parity
 plane: Core plane
 origin: Frontier Outlook
-milestone: SeeAI v1.0.0.A
+milestone: SeeML v1.0.0.A
 priority: P1
 ---
 ## Why

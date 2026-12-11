@@ -3,7 +3,7 @@ title: "SeeAI S1: frontend restructure — ingressor, accountant, topology, comp
 number: 147
 labels: enhancement,correctness,core-plane,design
 plane: Core plane
-milestone: SeeAI v1.0.0.B
+milestone: SeeML v1.0.0.B
 priority: P0
 ---
 ## Root cause

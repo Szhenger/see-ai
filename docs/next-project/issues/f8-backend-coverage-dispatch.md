@@ -3,7 +3,7 @@ title: "SeeAI F8: backend coverage and the dispatch model — softmax cross-entr
 number: 139
 labels: enhancement,efficiency,core-plane,frontier-parity
 plane: GPU backend
-milestone: SeeAI v1.0.0.A
+milestone: SeeML v1.0.0.A
 priority: P0
 ---
 ## Root cause: opcodes the Metal backend does not cover, and what a CPU-resident opcode costs (2026-09-24 systems review)

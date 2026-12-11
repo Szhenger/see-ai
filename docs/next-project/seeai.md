@@ -1,9 +1,9 @@
 # SeeML — the design (2026-09-24)
 
-*The source of truth for the **SeeAI v1.0.0.B** milestone. The issue
+*The source of truth for the **SeeML v1.0.0.B** milestone. The issue
 bodies in [`issues/`](issues/) (`s*.md`, `cr*.md`) carry a root cause and an
 acceptance each and cite a section here; they do not repeat it. The
-frontier-parity milestone SeeAI v1.0.0.A (F1–F9) is unchanged by this
+frontier-parity milestone SeeML v1.0.0.A (F1–F9) is unchanged by this
 document and is referenced where the two meet.*
 
 ## §1 Mission

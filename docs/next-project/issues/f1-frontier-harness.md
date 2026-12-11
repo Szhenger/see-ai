@@ -4,7 +4,7 @@ number: 129
 labels: enhancement,python-plane,frontier-parity
 plane: Python plane
 origin: Frontier Outlook
-milestone: SeeAI v1.0.0.A
+milestone: SeeML v1.0.0.A
 priority: P0
 ---
 ## Why

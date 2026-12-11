@@ -3,7 +3,7 @@ title: "SeeAI S3: the validation subsystem — the held-out split decided at com
 number: 149
 labels: enhancement,core-plane,doctrine
 plane: Core plane
-milestone: SeeAI v1.0.0.B
+milestone: SeeML v1.0.0.B
 priority: P0
 ---
 ## Root cause

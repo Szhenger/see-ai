@@ -3,7 +3,7 @@ title: "SeeAI F7: LoRA lowering — fold the rank-r scale into the GEMM alpha, b
 number: 138
 labels: enhancement,efficiency,core-plane,frontier-parity
 plane: Core plane
-milestone: SeeAI v1.0.0.A
+milestone: SeeML v1.0.0.A
 priority: P0
 ---
 ## Root cause: the LoRA lowering's structure (2026-09-24 systems review)
