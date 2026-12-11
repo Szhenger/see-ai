@@ -18,7 +18,7 @@
 #                     consecutive one fails (docs/benchmarks.md)
 #   frontier          the frontier row (tool/frontier_run.py, F1 #129) on
 #                     GitHub's hosted Apple-silicon runner: SmolLM-135M and
-#                     the synthesized dec_wide shape, SeeAI against
+#                     the synthesized dec_wide shape, SeeML against
 #                     torch.compile and MLX-LM on the same VM; on demand
 #                     with the `frontier` input, and on the schedule while
 #                     the repository variable SEEML_FRONTIER_NIGHTLY is
@@ -52,7 +52,7 @@ on:
       frontier:
         description: >-
           Also run the frontier rows (tool/frontier_run.py, F1 #129) on
-          GitHub's hosted Apple-silicon runner: SeeAI cpu / metal,
+          GitHub's hosted Apple-silicon runner: SeeML cpu / metal,
           torch.compile and MLX-LM on SmolLM-135M and on dec_wide, with
           the parity checks. Trend only.
         type: boolean
@@ -73,7 +73,7 @@ jobs:
     # GitHub's hosted Apple-silicon runner, not a self-hosted one (F1 #129,
     # 2026-10-30): this repository is public, and a self-hosted runner on a
     # public repository runs whatever workflow a fork's pull request brings
-    # to it. The hosted VM has Apple's paravirtual GPU — SeeAI's Metal
+    # to it. The hosted VM has Apple's paravirtual GPU — SeeML's Metal
     # backend runs there on every pull request (CI's macOS test cell) — and
     # the probe step below names what else it can run. Its numbers are a
     # VM's: the ratios inside one run are the trend; the absolute rows are
@@ -129,7 +129,7 @@ jobs:
           # 2.14's MPS evaluation fails to build a Metal pipeline over
           # cooperative tensors ("unsupported deferred-static-alloca-size
           # function body", dispatch of 2026-10-30), the Metal 4 tensor-op
-          # family SeeAI's own relaxed GEMM library cannot build there
+          # family SeeML's own relaxed GEMM library cannot build there
           # either. The torch MPS rows are taken on real Apple silicon
           # (docs/benchmarks.md).
           if not probe["mlx_metal"]:
