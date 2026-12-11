@@ -82,17 +82,24 @@ namespace seeml::update_rt {
 /// (PlanHeader::plan_hash) into the runner, and the loader holds every plan
 /// that reaches it — embedded, mapped from disk, or named by --plan — to it.
 /// The default admits no relaxed plan; an exact plan loads under any permit.
+/// A certificate scoped to the CPU (tool/certify_numerics.py --scope cpu)
+/// admits the plan everywhere but permits its relaxed arithmetic on the CPU
+/// alone: the CPU's relaxed GEMMs round no input, the Metal kernels do, and
+/// only the former was certified. The engine then runs the plan exact on
+/// any other backend (UpdateEngine: the relaxed bit is cleared).
 class RelaxedPlanPermit {
  public:
+  enum class Scope : uint8_t { kAllBackends, kCpuOnly };
   /// No relaxed plan: any kFlagRelaxed instruction refuses the load.
   constexpr RelaxedPlanPermit() = default;
   /// The one relaxed plan a granted certificate was checked for when the
   /// calling binary was built, by its seal. Zero is "none was": the value
   /// of a runner built without SEEML_CERTIFIED_PLAN_HASH.
   [[nodiscard]] static constexpr RelaxedPlanPermit CertifiedPlan(
-      uint64_t plan_hash) {
+      uint64_t plan_hash, Scope scope = Scope::kAllBackends) {
     RelaxedPlanPermit permit;
     permit.certified_plan_hash_ = plan_hash;
+    permit.scope_ = scope;
     return permit;
   }
   /// NOT a certificate — a measurement and testing permission: any relaxed
@@ -111,10 +118,16 @@ class RelaxedPlanPermit {
   constexpr bool uncertified_for_measurement() const {
     return uncertified_for_measurement_;
   }
+  /// Whether the relaxed arithmetic is permitted on the CPU alone (a
+  /// certified permit of Scope::kCpuOnly; never the measurement permit).
+  constexpr bool cpu_only() const {
+    return !uncertified_for_measurement_ && scope_ == Scope::kCpuOnly;
+  }
 
  private:
   uint64_t certified_plan_hash_ = 0;
   bool uncertified_for_measurement_ = false;
+  Scope scope_ = Scope::kAllBackends;
 };
 
 /// The relaxed rule (F2 #206): a plan with at least one kFlagRelaxed

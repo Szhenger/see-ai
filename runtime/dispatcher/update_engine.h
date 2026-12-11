@@ -240,6 +240,10 @@ class UpdateEngine {
   /// The resolved backend: its name ("cpu" | "metal"), its device label,
   /// and the fallback note from an `auto` resolution (empty if none).
   BackendKind backend_kind() const { return backend_kind_; }
+  /// The relaxed instructions this engine runs exact because the plan's
+  /// certificate covers the CPU alone and the backend is another (0 on
+  /// the CPU, under an all-backend certificate, or for an exact plan).
+  uint64_t relaxed_declined() const { return relaxed_declined_; }
   const char* backend_name() const;
   std::string backend_device() const;
   const std::string& backend_note() const { return backend_note_; }
@@ -475,6 +479,11 @@ class UpdateEngine {
   // spaces it binds; the destructor still releases it explicitly first.
   std::unique_ptr<ExecutorBackend> backend_;
   BackendKind backend_kind_ = BackendKind::kCpu;
+  // The loaded plan's permit is scoped to the CPU, and how many relaxed
+  // instructions KeepRelaxedInScope cleared for another backend.
+  bool relaxed_cpu_only_ = false;
+  uint64_t relaxed_declined_ = 0;
+  void KeepRelaxedInScope();
   std::string backend_note_;
   // The bound source model (v17): a read-only mmap of the file, the byte
   // extent the programs' source refs need from it (0 = none), and which

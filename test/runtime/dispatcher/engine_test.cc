@@ -1124,6 +1124,37 @@ TEST(RelaxedPermit, ARelaxedPlanLoadsOnlyUnderItsCertifiedSeal) {
   }
 }
 
+TEST(RelaxedPermit, ACpuScopedPermitAdmitsThePlanAndDeclinesNothingOnTheCpu) {
+  // RelaxedPlanPermit::Scope::kCpuOnly (certify_numerics.py --scope cpu):
+  // the seal rule is unchanged — the plan loads under its own seal only —
+  // and on the CPU, the backend the certificate priced, nothing is
+  // declined. (Metal declines every relaxed instruction:
+  // metal_backend_test's ACpuScopedCertificateRunsThePlanExactOnMetal.)
+  using Scope = RelaxedPlanPermit::Scope;
+  const std::vector<uint8_t> relaxed = MlpPlanAt(up::Precision::kCertifiedBf16);
+  ASSERT_FALSE(relaxed.empty());
+  const uint64_t seal = OpenPlan(relaxed).h.plan_hash;
+  static_assert(!RelaxedPlanPermit::CertifiedPlan(1).cpu_only());
+  static_assert(
+      RelaxedPlanPermit::CertifiedPlan(1, Scope::kCpuOnly).cpu_only());
+  static_assert(!RelaxedPlanPermit::UncertifiedForMeasurement().cpu_only());
+  {
+    UpdateEngine engine;
+    EXPECT_ERROR_CONTAINS(
+        engine.LoadFromMemory(
+            relaxed.data(), relaxed.size(),
+            RelaxedPlanPermit::CertifiedPlan(seal ^ 1, Scope::kCpuOnly)),
+        kAnotherPlan);
+  }
+  UpdateEngine engine;
+  ASSERT_OK(engine.LoadFromMemory(
+      relaxed.data(), relaxed.size(),
+      RelaxedPlanPermit::CertifiedPlan(seal, Scope::kCpuOnly)));
+  EXPECT_EQ(engine.relaxed_declined(), 0u);
+  ASSERT_OK_AND_ASSIGN(Dataset data, MakeClassificationData(32, kInDim, 7));
+  ASSERT_OK(engine.Train(data, 2, QuietOptions()));
+}
+
 TEST(RelaxedPermit, EveryLoadRouteHoldsTheRule) {
   // Embedded (LoadFromMemory), disk mode and --plan (LoadFromFileMapped),
   // and the tools' buffered read (LoadFromFile): one rule.

@@ -1171,6 +1171,102 @@ class CertifyPlansTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("does not vouch for this plan", log)
 
+    def test_a_cpu_scoped_certificate_models_the_cpu_and_builds_its_scope(self):
+        # --scope cpu (2026-12-11): the CPU's relaxed GEMMs (Accelerate's
+        # f32 SGEMM) round no input, so the relaxed arm reorders the f32
+        # sums and no more; the contract and the attestation say "cpu",
+        # build.sh reads the scope from the certificate and compiles it
+        # beside the seal, and a line that drops it builds nothing.
+        corpus = os.path.join(self.dir, "class.sds")
+        pkg = self.compile("mlp_relaxed_cpu", "mlp.smf", 8,
+                           "--precision", "certified-bf16")
+        plan_path = os.path.join(pkg, cn.PLAN_FILE)
+        status, log = run(cn, ["certify", pkg, "--corpus", corpus,
+                               "--steps", "4", "--scope", "cpu"])
+        self.assertEqual(status, 0, log)  # the default loss line, 1e-3
+        self.assertIn("scope cpu", log)
+        cert_path = os.path.join(pkg, cn.CERT_FILE)
+        with open(cert_path) as f:
+            cert = json.load(f)
+        self.assertEqual(cert["contract"]["scope"], cn.CPU_SCOPE)
+        self.assertEqual(cert["tolerances"]["relaxed_gemm_rel"], 2.0 ** -7)
+        site = cert["evidence"]["sites"][cn.RELAXED_GEMM_SITE]
+        self.assertLess(site["observed_rel"], 1e-5)  # f32 reordering only
+        self.assertLessEqual(site["observed_rel"], site["bound_rel"])
+        with open(cert_path) as f:
+            self.assertIn(cn.CPU_SCOPE_TOKEN, f.read())  # what build.sh reads
+        attest_path = os.path.join(pkg, cn.ATTESTATION_FILE)
+        with open(attest_path) as f:
+            attested = f.read()
+        self.assertTrue(attested.endswith(cn.ATTESTATION_SCOPE_SUFFIX + "\n"))
+        self.assertEqual(attested,
+                         cn.attestation_line(cert_path, plan_path) + "\n")
+        status, log = run(cn, ["verify", cert_path, "--plan", pkg])
+        self.assertEqual(status, 0, log)
+
+        # build.sh, its compiler a logger: the scope reaches the runner's
+        # compile line beside the seal.
+        cxx_log = os.path.join(self.dir, "cxx_cpu_scope.log")
+        logger = os.path.join(self.dir, "cxx_logger.sh")
+        with open(logger, "w") as f:
+            f.write(f'#!/bin/sh\necho "$*" >> "{cxx_log}"\n')
+        os.chmod(logger, 0o755)
+
+        def build_sh():
+            if os.path.exists(cxx_log):
+                os.unlink(cxx_log)
+            return subprocess.run(["sh", "build.sh"], cwd=pkg,
+                                  env=dict(os.environ, CXX=logger),
+                                  capture_output=True, text=True)
+        done = build_sh()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with open(cxx_log) as f:
+            main_line = [ln for ln in f if "update_main.cc" in ln][0]
+        self.assertIn(f"-DSEEML_CERTIFIED_PLAN_HASH=0x"
+                      f"{fx.Plan.load(plan_path).plan_hash:016x}ull", main_line)
+        self.assertIn("-DSEEML_CERTIFIED_SCOPE_CPU=1", main_line)
+        # The line without its scope is another line: no build, never a
+        # runner that would run the plan relaxed on every backend.
+        with open(attest_path, "w") as f:
+            f.write(attested.replace(cn.ATTESTATION_SCOPE_SUFFIX, ""))
+        done = build_sh()
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("does not attest", done.stderr)
+        with open(attest_path, "w") as f:
+            f.write(attested)
+        self.assertEqual(build_sh().returncode, 0)
+        # A build.sh from before the scope cannot carry it: the packer
+        # refuses it rather than build a runner of every backend.
+        script_path = os.path.join(pkg, "build.sh")
+        with open(script_path) as f:
+            script = f.read()
+        with open(script_path, "w") as f:
+            f.write(script.replace("-DSEEML_CERTIFIED_SCOPE_CPU=1", ""))
+        status, log = run(pack_update, [pkg])
+        self.assertEqual(status, 1, log)
+        self.assertIn("does not compile a scope", log)
+        with open(script_path, "w") as f:
+            f.write(script)
+        status, log = run(pack_update, [pkg])
+        self.assertEqual(status, 0, log)
+
+        # Scope is checked like the family: an unknown one is no contract.
+        other = json.loads(json.dumps(cert))
+        other["contract"]["scope"] = "gpu"
+        self.assertTrue(any("unknown contract scope" in p for p in
+                            cn.check_certificate(edited(other), plan_path)))
+        # ... and an observed run is of the CPU's kernels or of nothing.
+        problems = cn.check_observed(cert, {
+            "rtol": 1e-3, "plan_sha256": cert["plan"]["sha256"],
+            "cpp_backend": "metal", "cpp_relaxed_executed": 1})
+        self.assertTrue(any("covers the cpu backend only" in p
+                            for p in problems), problems)
+        problems = cn.check_observed(cert, {
+            "rtol": 1e-3, "plan_sha256": cert["plan"]["sha256"],
+            "cpp_backend": "cpu", "cpp_relaxed_executed": 1})
+        self.assertFalse(any("covers the cpu backend only" in p
+                             for p in problems), problems)
+
     def test_a_relaxed_plan_is_packaged_only_beside_its_certificate(self):
         # --precision certified-bf16 (v18): the packer refuses the plan bare,
         # the certifier prices the gemm.relaxed site (bf16 input rounding,
