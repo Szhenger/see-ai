@@ -128,7 +128,26 @@ std::expected<void, std::string> UpdateEngine::SelectBackend(
   backend_ = std::move(sel->backend);
   backend_kind_ = sel->resolved;
   backend_note_ = std::move(sel->note);
+  if (arena_) KeepRelaxedInScope();
   return {};
+}
+
+// A certificate scoped to the CPU (RelaxedPlanPermit::cpu_only) priced the
+// CPU's relaxed arithmetic only — f32 SGEMM, no input rounding — so on any
+// other backend the plan runs exact: the relaxed bit is a permission, and
+// clearing it in the engine's own copy of the programs withdraws it from
+// every kernel choice at once (the Metal tensor-op GEMMs, the matrix-tile
+// attention, the low-rank fold's planning). One way only: a plan loaded
+// for the CPU and moved to Metal stays exact if moved back.
+void UpdateEngine::KeepRelaxedInScope() {
+  if (!relaxed_cpu_only_ || backend_kind_ == BackendKind::kCpu) return;
+  for (auto* program :
+       {&train_program_, &merge_program_, &eval_program_, &step_program_})
+    for (up::UpdateInstruction& ins : *program)
+      if (ins.flags & up::kFlagRelaxed) {
+        ins.flags = static_cast<uint16_t>(ins.flags & ~up::kFlagRelaxed);
+        ++relaxed_declined_;
+      }
 }
 
 const char* UpdateEngine::backend_name() const { return backend_->name(); }
@@ -277,6 +296,9 @@ std::expected<void, std::string> UpdateEngine::Initialize(
   merge_program_ = std::move(d.merge);
   eval_program_ = std::move(d.eval);
   step_program_ = std::move(d.step);
+  relaxed_cpu_only_ = permit.cpu_only();
+  relaxed_declined_ = 0;
+  KeepRelaxedInScope();
   grad_accum_ = std::max<uint64_t>(1, header.grad_accum_steps);
   // The step-latency split's phase boundaries (the profiler's, #202).
   profiler_.Bind(train_program_);

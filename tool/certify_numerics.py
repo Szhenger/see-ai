@@ -76,9 +76,22 @@ file is keyed: they hold the rule against accident — a stale, edited or
 mismatched file — not against someone who writes consistent evidence, or
 the line, by hand (docs/formats.md).
 
+A certificate may be scoped to the CPU (--scope cpu, 2026-12-11). Only the
+Metal tensor-op kernels round a relaxed GEMM's activation to bfloat16; the
+CPU runs the same instructions on Accelerate's f32 SGEMM, which rounds
+nothing (one SmolLM-135M step: 1.6e-6 from the exact kernels against
+Metal's 3.3e-3). A cpu-scoped certificate models exactly that — the
+relaxed arm reorders the f32 sums and rounds no input — under the same
+family, tolerances and ceilings, and says so in its contract
+("scope": "cpu") and its attestation (" scope=cpu"). The package's
+build.sh compiles the scope into the runner beside the seal, and the
+runner then runs the plan relaxed on the CPU only: on any other backend
+it clears the relaxed permission and runs every instruction exact. A
+certificate with no scope covers every backend, as before.
+
 Usage:
     certify_numerics.py certify PLAN_OR_PACKAGE --corpus c.sds
-        [--steps N] [--lanes W] [--seed S] [--val-fraction F]
+        [--steps N] [--lanes W] [--seed S] [--val-fraction F] [--scope cpu]
         [--max-site-error F] [--max-loss-deviation F] [--out cert.json]
     certify_numerics.py verify cert.json --plan plan.seeu
         [--corpus c.sds] [--source model.smf] [--observed diff.json]
@@ -121,6 +134,10 @@ ATTESTATION_FILE = "numerics_certificate.attest"
 ATTESTATION_FORMAT = ("seeml-numerics-certificate v1 granted "
                       "plan-sha256={plan_sha256} plan-seal={plan_seal} "
                       "certificate-sha256={certificate_sha256}")
+# Appended for a cpu-scoped certificate; build.sh finds CPU_SCOPE_TOKEN in
+# the certificate (written by fx.write_report: indent 2, ": " separators).
+ATTESTATION_SCOPE_SUFFIX = " scope=cpu"
+CPU_SCOPE_TOKEN = '"scope": "cpu"'
 # The two contracts a certificate can state (F2 #130's decision,
 # 2026-10-30). A certificate certifies the relaxations its plan takes:
 #
@@ -191,6 +208,11 @@ MIN_EVIDENCE_STEPS = 2
 # rounding is up to 2^-8 relative per element where the reductions above
 # are 2^-24 per term.
 RELAXED_GEMM_SITE = fx.RELAXED_SITE
+# The backends a certificate covers: every one (no "scope" in the
+# contract, every certificate before 2026-12-11) or the CPU alone, whose
+# relaxed GEMMs round no input (see the module docstring).
+CPU_SCOPE = "cpu"
+SCOPES = ("all", CPU_SCOPE)
 # bfloat16, round to nearest: 8 significant bits, so half an ulp is 2^-8
 # of the value at most (1 + 2^-8 + tiny rounds to 1 + 2^-7). It was 2^-9
 # until 2026-12-11, which left the any-order bound of a relaxed GEMM at
@@ -313,17 +335,22 @@ class LaneBackend(fx.NumpyBackend):
     `lanes` strided accumulators. Tracks, per reduction, the a-priori bound
     relative to the result's scale (worst over the current instruction)."""
 
-    def __init__(self, lanes):
+    def __init__(self, lanes, round_inputs=True):
         super().__init__("float64")
         if lanes < 1 or lanes & (lanes - 1):
             raise fx.PlanError("--lanes must be a power of two")
         self.lanes, self.name = lanes, f"relaxed-f32x{lanes}"
         self.bound_rel = 0.0
         self._input_roundoff = 0.0  # set by relax_input for the next matmul
+        # False under a cpu-scoped contract: the CPU's relaxed GEMMs (f32
+        # SGEMM) round no input, so the arm reorders the sums and no more.
+        self.round_inputs = round_inputs
 
     relaxed_gemms = True  # the relaxed arm models the v18 GEMM family
 
     def relax_input(self, a):
+        if not self.round_inputs:
+            return a
         self._input_roundoff = BF16_UNIT_ROUNDOFF
         return fx.round_bf16(self.np, a)
 
@@ -549,9 +576,10 @@ class RelaxedExecutor(fx.Executor):
     lane backend — every site under P3's family, only the flagged ones
     under the flagged family (`relax`)."""
 
-    def __init__(self, plan, lanes, source=None, relax=is_site):
+    def __init__(self, plan, lanes, source=None, relax=is_site,
+                 round_inputs=True):
         super().__init__(plan, fx.NumpyBackend("float64"), source)
-        self.lane = LaneBackend(lanes)
+        self.lane = LaneBackend(lanes, round_inputs)
         self.relax = relax
 
     def execute(self, section, scalars=None, on_instruction=None):
@@ -567,9 +595,9 @@ class LockstepExecutor(fx.Executor):
     """The reference arm, measuring each site instruction's relaxed result
     against its exact one on the same inputs."""
 
-    def __init__(self, plan, lanes, source=None):
+    def __init__(self, plan, lanes, source=None, round_inputs=True):
         super().__init__(plan, fx.NumpyBackend("float64"), source)
-        self.lane, self.sites = LaneBackend(lanes), {}
+        self.lane, self.sites = LaneBackend(lanes, round_inputs), {}
         # The sites a kFlagRelaxed instruction was measured at: a relaxed
         # attention site shares its name with the eval program's exact
         # instructions, so `sites` alone cannot say a flagged one ran.
@@ -727,9 +755,13 @@ def cmd_certify(args):
 
     # Lockstep evidence rides the reference arm of the free run: the
     # operands every site sees are the ones real training produces.
-    arms = {"reference": LockstepExecutor(plan, args.lanes, args.source),
+    # The scope decides what the relaxed arm models (module docstring):
+    # under "cpu" no relaxed GEMM rounds its input.
+    round_inputs = args.scope != CPU_SCOPE
+    arms = {"reference": LockstepExecutor(plan, args.lanes, args.source,
+                                          round_inputs),
             "relaxed": RelaxedExecutor(plan, args.lanes, args.source,
-                                       relax)}
+                                       relax, round_inputs)}
     runs = {}
     for name, ex in arms.items():
         corpus, val = feed()
@@ -794,7 +826,10 @@ def cmd_certify(args):
         "contract": {"family": family, "model_lanes": args.lanes,
                      "unit_roundoff": UNIT_ROUNDOFF,
                      "bf16_unit_roundoff": BF16_UNIT_ROUNDOFF,
-                     "sites": enforced},
+                     "sites": enforced,
+                     # Absent: every backend (the pre-2026-12-11 meaning).
+                     **({"scope": CPU_SCOPE} if args.scope == CPU_SCOPE
+                        else {})},
         "evidence": {"steps": args.steps, "seed": args.seed,
                      "val_fraction": fx.effective_val_fraction(
                          plan, args.val_fraction),
@@ -809,7 +844,10 @@ def cmd_certify(args):
     reasons = conclude(cert, plan_path, never_ran)["reasons"]
 
     print(f"certify_numerics: contract {family} over "
-          f"{len(enforced)} enforced site(s)")
+          f"{len(enforced)} enforced site(s)"
+          + ("; scope cpu: the relaxed GEMMs round no input, and the "
+             "runner runs the plan relaxed on the CPU only"
+             if args.scope == CPU_SCOPE else ""))
     worst_at = arms["reference"].worst_at
     for name, stat in cert["evidence"]["sites"].items():
         print(f"certify_numerics: {name:<18} {stat['instances']:>5} "
@@ -1011,9 +1049,25 @@ def attestation_path(cert_path):
 def attestation_line(cert_path, plan_path):
     """The one line that attests `cert_path` for `plan_path`, from the two
     files' bytes — the line build.sh recomputes."""
-    return ATTESTATION_FORMAT.format(
+    line = ATTESTATION_FORMAT.format(
         plan_sha256=sha256_file(plan_path), plan_seal=plan_seal(plan_path),
         certificate_sha256=sha256_file(cert_path))
+    # A cpu-scoped certificate says so on the line, and build.sh derives
+    # the same suffix from the certificate's own bytes: a line that drops
+    # it, or a scope build.sh cannot read, is a mismatch and no build —
+    # never a runner that runs the plan relaxed on another backend.
+    return line + (ATTESTATION_SCOPE_SUFFIX
+                   if certificate_scope(cert_path) == CPU_SCOPE else "")
+
+
+def certificate_scope(cert_path):
+    """The scope a certificate file states: CPU_SCOPE or "all"."""
+    try:
+        with open(cert_path) as f:
+            contract = json.load(f).get("contract") or {}
+    except (OSError, ValueError) as e:
+        raise fx.PlanError(f"cannot read {cert_path}: {e}")
+    return contract.get("scope", "all")
 
 
 def write_attestation(cert_path, plan_path):
@@ -1095,6 +1149,10 @@ def check_certificate(cert, plan_path, corpus_path=None, source_path=None):
         if cert["contract"]["family"] not in FAMILIES:
             problems.append(f"unknown contract family "
                             f"{cert['contract']['family']!r}")
+        if cert["contract"].get("scope", CPU_SCOPE) != CPU_SCOPE:
+            problems.append(f"unknown contract scope "
+                            f"{cert['contract']['scope']!r} (absent: every "
+                            f"backend; {CPU_SCOPE!r}: the CPU alone)")
         # F2 #206: a tolerance above its ceiling, or a free run below the
         # floor, is a refusal here — not a NOTE where the binary is built.
         problems.extend(strength_problems(cert))
@@ -1169,6 +1227,14 @@ def check_observed(cert, observed):
                     plan_hash != cert["plan"]["plan_hash"]):
                 problems.append("the observed run was of a different plan "
                                 "(plan hash mismatch)")
+        # A cpu-scoped certificate vouches for the CPU's relaxed kernels
+        # only; a run of another backend's is not its evidence.
+        if (cert["contract"].get("scope") == CPU_SCOPE
+                and observed.get("cpp_backend") != CPU_SCOPE):
+            problems.append(
+                "the certificate covers the cpu backend only and the "
+                f"observed run's C++ arm was {observed.get('cpp_backend')!r}"
+                ": observe it with frontier_exec.py diff --cpp-backend cpu")
         # Review F42, both halves. The certified site is measured only when
         # the C++ arm ran its relaxed GEMMs on a relaxed kernel — the probe
         # counts them per instruction, and the exact kernels measure f32
@@ -1296,6 +1362,13 @@ def build_parser():
                    help="the free run's length: default 20, at least "
                         f"{MIN_EVIDENCE_STEPS}")
     c.add_argument("--lanes", type=int, default=8)
+    c.add_argument("--scope", choices=SCOPES, default="all",
+                   help="the backends the certificate covers: all (the "
+                        "relaxed GEMMs modelled as the Metal tensor-op "
+                        "kernels compute them, bf16 inputs) or cpu (as "
+                        "Accelerate's f32 SGEMM does, no input rounding; "
+                        "the runner then runs the plan relaxed on the CPU "
+                        "alone)")
     c.add_argument("--seed", type=int, default=0)
     c.add_argument("--val-fraction", type=float, default=None,
                    help="held out by position (default 0.1); refused for a "

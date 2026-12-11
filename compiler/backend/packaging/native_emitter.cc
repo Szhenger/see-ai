@@ -284,9 +284,20 @@ void AppendCertificateGate(std::string& s) {
   s += "  exit 1\n";
   s += "fi\n";
   s += "PLAN_SEAL=\"$8$7$6$5$4$3$2$1\"\n";
+  // A certificate scoped to the CPU (tool/certify_numerics.py --scope cpu)
+  // states it in its contract and on its attestation: the suffix is read
+  // here from the certificate's own bytes, so a line that drops it — or a
+  // certificate this grep cannot read — is a mismatch below, never a runner
+  // that runs the plan relaxed on another backend.
+  s += "# A certificate scoped to the CPU says so in its contract and on the "
+       "line.\n";
+  s += "SCOPE_SUFFIX=\n";
+  s += "if grep -qF '\"scope\": \"cpu\"' numerics_certificate.json; then\n";
+  s += "  SCOPE_SUFFIX=\" scope=cpu\"\n";
+  s += "fi\n";
   s += "ATTESTATION=\"seeml-numerics-certificate v1 granted "
        "plan-sha256=$PLAN_SHA plan-seal=$PLAN_SEAL "
-       "certificate-sha256=$CERT_SHA\"\n";
+       "certificate-sha256=$CERT_SHA$SCOPE_SUFFIX\"\n";
   s += "if [ \"$(cat numerics_certificate.attest)\" != \"$ATTESTATION\" ]; "
        "then\n";
   s += "  echo \"build.sh: numerics_certificate.attest does not attest "
@@ -303,6 +314,10 @@ void AppendCertificateGate(std::string& s) {
   s += "# The gate passed: this binary may run this relaxed plan, and no "
        "other.\n";
   s += "CERT_FLAGS=\"-DSEEML_CERTIFIED_PLAN_HASH=0x${PLAN_SEAL}ull\"\n";
+  s += "# ... on the CPU alone, when the certificate is scoped to it.\n";
+  s += "if [ -n \"$SCOPE_SUFFIX\" ]; then\n";
+  s += "  CERT_FLAGS=\"$CERT_FLAGS -DSEEML_CERTIFIED_SCOPE_CPU=1\"\n";
+  s += "fi\n";
 }
 
 /// The compile flags: the tile hook, and Accelerate for a relaxed plan.

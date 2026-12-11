@@ -120,10 +120,16 @@ TEST(NativeEmitter, EmitsCompletePackage) {
                       "engine.LoadFromFileMapped(plan_path, kRelaxedPermit)");
   EXPECT_STR_CONTAINS(
       main_tu, "engine.LoadFromMemory(kSeemlUpdatePlan, kSeemlUpdatePlanSize,");
+  // The seal, and the scope its certificate states (2026-12-11: the CPU
+  // alone, or every backend).
   EXPECT_STR_CONTAINS(main_tu,
-                      "RelaxedPlanPermit::CertifiedPlan(\n"
-                      "          SEEML_CERTIFIED_PLAN_HASH)");
+                      "using Permit = seeml::update_rt::RelaxedPlanPermit;");
+  EXPECT_STR_CONTAINS(
+      main_tu,
+      "Permit::CertifiedPlan(\n"
+      "      SEEML_CERTIFIED_PLAN_HASH, SEEML_CERTIFIED_SCOPE_CPU");
   EXPECT_STR_CONTAINS(main_tu, "#define SEEML_CERTIFIED_PLAN_HASH 0ull");
+  EXPECT_STR_CONTAINS(main_tu, "#define SEEML_CERTIFIED_SCOPE_CPU 0");
   EXPECT_EQ(main_tu.find("UncertifiedForMeasurement"), std::string::npos);
   EXPECT_STR_CONTAINS(main_tu, "this package carries no embedded plan");
   EXPECT_STR_CONTAINS(main_tu, "[--plan update_plan.seeu]");

@@ -100,6 +100,9 @@ DISK_COMPILE_LINE = "$CXX $FLAGS -c update_plan_none.cc -o update_plan_embedded.
 # does not carry it predates the device-side gate — its vendored runtime
 # runs any relaxed plan — and is not packed.
 CERTIFIED_HASH_DEFINE = "-DSEEML_CERTIFIED_PLAN_HASH=0x${PLAN_SEAL}ull"
+# ... and, for a certificate scoped to the CPU (certify --scope cpu), the
+# scope beside it: the runner then runs the plan relaxed on the CPU alone.
+CERTIFIED_SCOPE_DEFINE = "-DSEEML_CERTIFIED_SCOPE_CPU=1"
 
 # The plan size from which the packer leaves the plan beside the binary
 # instead of embedding it (#158). Measured on macOS arm64 (2026-09-28): a
@@ -407,6 +410,8 @@ def check_certificate(package_dir: str, plan_path: str) -> Optional[dict]:
             # one relaxed plan the built binary will load.
             "attestation": attestation, "certified_plan_seal": seal,
             "sites": cert["contract"]["sites"],
+            # Absent from the contract: every backend (2026-12-11).
+            "scope": cert["contract"].get("scope", "all"),
             "site_rel_tolerance": cert["tolerances"]["site_rel"],
             "tolerances": dict(cert["tolerances"]),
             "evidence_steps": cert.get("evidence", {}).get("steps"),
@@ -466,6 +471,14 @@ def pack(opts: Options) -> dict:
             "the script is an exact plan's): the binary it builds would "
             "either run any relaxed plan or refuse this one — re-emit the "
             "package with a current seeml-update-compile")
+    if (relaxed and certificate and certificate.get("scope") == "cpu"
+            and CERTIFIED_SCOPE_DEFINE not in script):
+        raise PackError(
+            f"the numerics certificate is scoped to the cpu and {BUILD_SCRIPT} "
+            "does not compile a scope (no SEEML_CERTIFIED_SCOPE_CPU: its "
+            "emitter predates 2026-12-11): the binary it builds would run "
+            "the plan relaxed on every backend — re-emit the package with a "
+            "current seeml-update-compile")
 
     mode = choose_mode(opts.mode, plan_bytes)
     adapted: Optional[str] = None

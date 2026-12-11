@@ -62,6 +62,12 @@ extern const size_t kSeemlUpdatePlanSize;
 #ifndef SEEML_CERTIFIED_PLAN_HASH
 #define SEEML_CERTIFIED_PLAN_HASH 0ull
 #endif
+// 1 when that certificate is scoped to the CPU (build.sh reads it from the
+// certificate and its attestation): the plan then runs relaxed on the CPU
+// alone, and exact on any other backend.
+#ifndef SEEML_CERTIFIED_SCOPE_CPU
+#define SEEML_CERTIFIED_SCOPE_CPU 0
+#endif
 
 namespace {
 
@@ -735,9 +741,11 @@ struct Gate {
   // build checked a granted numerics certificate for, or none. No flag
   // widens it — a relaxed plan that is not that plan is refused here,
   // embedded, beside the binary or named by --plan.
-  constexpr auto kRelaxedPermit =
-      seeml::update_rt::RelaxedPlanPermit::CertifiedPlan(
-          SEEML_CERTIFIED_PLAN_HASH);
+  using Permit = seeml::update_rt::RelaxedPlanPermit;
+  constexpr auto kRelaxedPermit = Permit::CertifiedPlan(
+      SEEML_CERTIFIED_PLAN_HASH, SEEML_CERTIFIED_SCOPE_CPU
+                                     ? Permit::Scope::kCpuOnly
+                                     : Permit::Scope::kAllBackends);
   if (plan_path.empty()) {
     if (auto r = engine.LoadFromMemory(kSeemlUpdatePlan, kSeemlUpdatePlanSize,
                                        kRelaxedPermit);
@@ -761,6 +769,12 @@ struct Gate {
   // determinism doctrine): the banner, the gate line below, and the report.
   std::fprintf(stderr, "seeml-update: backend %s (%s)\n", engine.backend_name(),
                engine.backend_device().c_str());
+  if (engine.relaxed_declined() > 0)
+    std::fprintf(stderr,
+                 "seeml-update: the numerics certificate covers the cpu "
+                 "backend only: %llu relaxed instruction(s) run exact on %s\n",
+                 static_cast<unsigned long long>(engine.relaxed_declined()),
+                 engine.backend_name());
 
   // Fail fast: the plan's emit offsets are only meaningful inside the exact
   // file it was compiled from, and commit would refuse anyway — but only

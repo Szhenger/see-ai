@@ -53,17 +53,20 @@ struct Run {
   std::vector<float> persistent;
   float eval_loss = 0.0f;
   std::string device;
+  uint64_t relaxed_executions = 0;
+  uint64_t relaxed_declined = 0;
 };
 
 using DataMaker = std::expected<Dataset, std::string> (*)(uint64_t seed);
 
 std::expected<Run, std::string> TrainOn(BackendKind kind,
                                         const std::vector<uint8_t>& plan,
-                                        DataMaker make, uint64_t steps) {
+                                        DataMaker make, uint64_t steps,
+                                        RelaxedPlanPermit permit = {}) {
   UpdateEngine engine;
   if (auto r = engine.SelectBackend(kind); !r)
     return std::unexpected(r.error());
-  if (auto r = engine.LoadFromMemory(plan.data(), plan.size()); !r)
+  if (auto r = engine.LoadFromMemory(plan.data(), plan.size(), permit); !r)
     return std::unexpected(r.error());
   auto data = make(17);
   if (!data) return std::unexpected(data.error());
@@ -82,6 +85,8 @@ std::expected<Run, std::string> TrainOn(BackendKind kind,
   if (!eval) return std::unexpected(eval.error());
   run.eval_loss = *eval;
   run.device = engine.backend_device();
+  run.relaxed_executions = engine.relaxed_executions();
+  run.relaxed_declined = engine.relaxed_declined();
   return run;
 }
 
@@ -1679,6 +1684,62 @@ TEST(MetalBackend, TheLowRankFoldIsTheTwoDispatchesAndKnowsItsLegality) {
 
 std::expected<Dataset, std::string> WideClassData(uint64_t seed) {
   return MakeClassificationData(64, 64, seed);
+}
+
+TEST(MetalBackend, ACpuScopedCertificateRunsThePlanExactOnMetal) {
+  // A certificate scoped to the CPU (certify_numerics.py --scope cpu)
+  // priced Accelerate's f32 SGEMM, which rounds no input; the Metal
+  // tensor-op kernels round to bf16. So under RelaxedPlanPermit's
+  // kCpuOnly the engine clears the relaxed bit on Metal: no relaxed kernel
+  // runs, and the training is the exact plan's bit for bit. The same plan
+  // under an all-backend permit runs relaxed where the library exists.
+  if (Skip()) return;
+  SmfModel m = MakeMlp(64, 64, 4, 42);
+  UpdateConfig c = BaseConfig(32);
+  auto exact = UpdateCompiler(c).Compile(m);
+  ASSERT_OK(exact);
+  c.precision = Precision::kCertifiedBf16;
+  auto relaxed = UpdateCompiler(c).Compile(m);
+  ASSERT_OK(relaxed);
+  PlanHeader h;
+  std::memcpy(&h, relaxed->plan.data(), sizeof(h));
+  using Scope = RelaxedPlanPermit::Scope;
+  const auto cpu_only =
+      RelaxedPlanPermit::CertifiedPlan(h.plan_hash, Scope::kCpuOnly);
+  auto base = TrainOn(BackendKind::kMetal, exact->plan, WideClassData, 6);
+  ASSERT_OK(base);
+  auto scoped =
+      TrainOn(BackendKind::kMetal, relaxed->plan, WideClassData, 6, cpu_only);
+  ASSERT_OK(scoped);
+  EXPECT_GT(scoped->relaxed_declined, 0u);
+  EXPECT_EQ(scoped->relaxed_executions, 0u);
+  ASSERT_EQ(scoped->curve.size(), base->curve.size());
+  EXPECT_EQ(std::memcmp(scoped->curve.data(), base->curve.data(),
+                        base->curve.size() * sizeof(float)),
+            0);
+  EXPECT_TRUE(scoped->persistent == base->persistent);
+  EXPECT_EQ(scoped->eval_loss, base->eval_loss);
+  // On the CPU the scope declines nothing.
+  auto on_cpu =
+      TrainOn(BackendKind::kCpu, relaxed->plan, WideClassData, 2, cpu_only);
+  ASSERT_OK(on_cpu);
+  EXPECT_EQ(on_cpu->relaxed_declined, 0u);
+  // Every backend's certificate: nothing declined, and the tensor-op GEMMs
+  // run where this host has the library.
+  auto all = TrainOn(BackendKind::kMetal, relaxed->plan, WideClassData, 6,
+                     RelaxedPlanPermit::CertifiedPlan(h.plan_hash));
+  ASSERT_OK(all);
+  EXPECT_EQ(all->relaxed_declined, 0u);
+  if (all->device.find("Metal 4 tensor-op library available") !=
+      std::string::npos)
+    EXPECT_GT(all->relaxed_executions, 0u);
+  // A plan loaded for the CPU and moved to Metal is declined there too.
+  UpdateEngine engine;
+  ASSERT_OK(engine.LoadFromMemory(relaxed->plan.data(), relaxed->plan.size(),
+                                  cpu_only));
+  EXPECT_EQ(engine.relaxed_declined(), 0u);
+  ASSERT_OK(engine.SelectBackend(BackendKind::kMetal));
+  EXPECT_EQ(engine.relaxed_declined(), scoped->relaxed_declined);
 }
 
 TEST(MetalBackend, ANonFiniteGradientNormIsRefusedAlikeOnBothBackends) {

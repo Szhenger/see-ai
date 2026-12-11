@@ -157,7 +157,8 @@ class SeamTest(unittest.TestCase):
         # Both routes load under the one relaxed permit the binary was
         # built with (F2 #206): the certified seal, or none.
         self.assertIn("LoadFromFileMapped(plan_path, kRelaxedPermit)", driver)
-        self.assertIn("RelaxedPlanPermit::CertifiedPlan(", driver)
+        self.assertIn("Permit::CertifiedPlan(", driver)
+        self.assertIn("#define SEEML_CERTIFIED_SCOPE_CPU 0\n", driver)
         self.assertNotIn("UncertifiedForMeasurement", driver)
 
     def test_plan_magic_matches_the_plan_schema(self):
