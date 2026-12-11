@@ -56,6 +56,19 @@ These rules are normative. A number taken any other way is not a benchmark.
     when the two differ by more than 10 %: at few repeats the slope carries
     the runs' lifecycle variance (load, evaluation, commit), which is not
     steps. The slope is the step only for a runner that reports no clock.
+- **Record the GPU's clock, and compare rows at the same power state.**
+  On battery in Low Power Mode a busy Apple GPU is power-capped, and one
+  left idle part of the time is not, so a ratio between rows that load the
+  GPU differently measures the cap as well as the code. On an M5
+  (2026-12-11) the SeeML runner trained SmolLM-135M at about 1.2 GHz while
+  compiled PyTorch MPS ran at about 1.41–1.45 GHz, of a 1.62 GHz peak, and
+  serialized profiles ran at the peak: the 1.33 clock ratio was the whole
+  gap between the pipelined step and the sum of its kernels. Every Metal
+  row of `tool/frontier_run.py` therefore carries `gpu_state` (IOReport's
+  performance-state residency, the mean clock while active, the power
+  source and Low Power Mode; `tool/seeml/gpu_state.py`) and prints a NOTE
+  when the GPU ran capped. Headline ratios come from AC power with Low
+  Power Mode off.
 - **Decide on the right object.** Kernel decisions are taken on the
   train-only Metal profile (`SEEML_METAL_PROFILE=1 --val-frac 0
   --eval-every 0`): with validation on, the evaluations' forward passes
@@ -332,7 +345,10 @@ So how does SeeML compare? Here is the latest statistical run. Read the
 setting before the numbers.
 
 - **What ran:** commit `4eb1138` on an Apple M5, **on battery in Low Power
-  Mode**. One LoRA step, rank 8, 4 × 128 tokens. Comparators PyTorch
+  Mode**, where a busy GPU is power-capped: the SeeML and MLX rows ran near
+  1.2 GHz and the PyTorch MPS rows near 1.45 GHz (measured 2026-12-11; see
+  Measurement discipline), so the GPU ratios below likely understate SeeML
+  against PyTorch. An AC rerun is owed. One LoRA step, rank 8, 4 × 128 tokens. Comparators PyTorch
   2.14.0 and MLX 0.32.2.
 - **Corpus:** `cat docs/*.md` **at commit `4eb1138`** — these documents as
   they stood before they were rewritten. Rewriting them changes the corpus,

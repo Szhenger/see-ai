@@ -346,6 +346,38 @@ def energy_meter():
     return EnergyMeter()
 
 
+def gpu_state_meter():
+    """The GPU clock meter (tool/seeml/gpu_state.py): IOReport's
+    performance-state residency without root on macOS, and the power state;
+    unavailable, with the reason, elsewhere. A GPU row carries it because
+    under Low Power Mode on battery a busy GPU is power-capped while one
+    left idle part of the time is not (2026-12-11: the SeeML runner at about
+    1.2 GHz, compiled PyTorch MPS at about 1.45 GHz, peak 1.62 GHz)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from seeml.gpu_state import GpuStateMeter
+    return GpuStateMeter()
+
+
+def merge_gpu_states(readings):
+    from seeml.gpu_state import merge
+    return merge(readings)
+
+
+def note_gpu_state(label, reading):
+    """Prints the row's GPU clock, and a note when it ran below its peak
+    or under Low Power Mode: a ratio against a row that loaded the GPU
+    differently then measures the power cap as well as the code."""
+    from seeml.gpu_state import describe
+    line = describe(reading)
+    if line is None:
+        return
+    capped = ((reading.get("power") or {}).get("low_power_mode")
+              or (reading.get("clock_fraction") or 1.0) < 0.9)
+    print(f"frontier_run {label}: {'NOTE ' if capped else ''}{line}")
+
+
 def energy_fields(reading, tokens, j_per_step=None, steps=None, compute="gpu"):
     """The row's `energy` object from a meter reading: whole-SoC, the
     continuously published domains that moved (`scope`), the burst ones
@@ -710,6 +742,7 @@ def cmd_torch(args):
     curve, wall, fwd, bwd, optt = [], [], [], [], []
     peak_dev = 0
     meter = energy_meter().start()  # the training loop alone (F6 #134)
+    clock = gpu_state_meter().start()
     for step in range(1, args.steps + 1):
         ids = [next(order) for _ in range(args.batch)]
         rec = torch.from_numpy(train_rec[ids]).to(args.device)
@@ -740,6 +773,7 @@ def cmd_torch(args):
         if step in dump_at:
             dump(step)
     energy = meter.stop()
+    gpu_state = clock.stop()
     val1 = nan if args.skip_eval else evaluate()
     w = min(args.warmup, args.steps - 1)
     step_s = statistics.median(wall[w:])
@@ -773,8 +807,11 @@ def cmd_torch(args):
         peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         peak_device_bytes=peak_dev, loss_curve=curve,
         energy=energy_fields(energy, tokens, steps=args.steps,
-                             compute="gpu" if args.device == "mps" else "cpu"))
+                             compute="gpu" if args.device == "mps" else "cpu"),
+        gpu_state=gpu_state)
     write_report(args.report, report)
+    if args.device == "mps":
+        note_gpu_state("torch", gpu_state)
     print(f"frontier_run torch: {args.device} compile={bool(args.compile)} {args.dtype}: "
           f"{report['step_ms']:.1f} ms/step, {report['tokens_per_s']:.0f} tok/s, warm-up "
           f"{report['warmup_s']:.1f} s, val {val0[0]:.4f} -> {val1[0]:.4f}")
@@ -883,11 +920,13 @@ def cmd_mlx(args):
                                                    "mlx_adapters.safetensors"))
     mx.reset_peak_memory()
     meter = energy_meter().start()  # the trainer's run alone (F6 #134)
+    clock = gpu_state_meter().start()
     t1 = time.perf_counter()
     train(model, opt, CacheDataset(TokenRecords(train_rec)), CacheDataset(TokenRecords(val_rec)),
           args=targs, training_callback=cb)
     train_wall = time.perf_counter() - t1
     energy = meter.stop()
+    gpu_state = clock.stop()
     val1 = evaluate()
     reports = cb.train[1:] or cb.train
     it_s = statistics.median(r["iterations_per_second"] for r in reports)
@@ -914,8 +953,10 @@ def cmd_mlx(args):
         val_loss=[val0[0], val1[0]], val_acc=[val0[1], val1[1]],
         peak_device_bytes=int(mx.get_peak_memory()),
         peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-        energy=energy_fields(energy, tokens, steps=args.steps))
+        energy=energy_fields(energy, tokens, steps=args.steps),
+        gpu_state=gpu_state)
     write_report(args.report, report)
+    note_gpu_state("mlx", gpu_state)
     print(f"frontier_run mlx: {precision}: {report['step_ms']:.1f} ms/step, "
           f"{report['tokens_per_s']:.0f} tok/s, val {val0[0]:.4f} -> {val1[0]:.4f}")
     return 0
@@ -1011,11 +1052,13 @@ def cmd_seeml(args):
             if os.path.exists(f):
                 os.remove(f)
         meter = energy_meter().start()  # the whole run; the lo/hi slope removes the lifecycle
+        clock = gpu_state_meter().start()
         rc, out, wall, rss = _timed(
             [binary, "--model", args.model, "--data", args.data, "--out", model_out,
              *val_args, "--seed", str(args.seed), "--steps", str(steps),
              "--eval-every", "0", "--backend", args.backend, "--report", rep], env)
         energy = meter.stop()
+        gpu_state = clock.stop()
         report = json.load(open(rep)) if os.path.exists(rep) else {}
         sha = None
         if os.path.exists(model_out):
@@ -1027,6 +1070,7 @@ def cmd_seeml(args):
                              f"run:\n{out[-1500:]}")
         return {"steps": steps, "exit": rc, "wall_s": wall, "peak_rss_bytes": rss,
                 "report": report, "committed_sha256": sha, "energy": energy,
+                "gpu_state": gpu_state,
                 "device": device.group(1) if device else None,
                 "launch_s": launch_overhead_s(wall, report)}
 
@@ -1140,8 +1184,13 @@ def cmd_seeml(args):
         first_launch_s=first_launch_s,
         peak_rss_bytes=max(r["peak_rss_bytes"] for r in runs + ([quality] if quality else [])),
         energy=energy,
+        # The runs' GPU clocks merged (median); each run keeps its own.
+        gpu_state=merge_gpu_states([r["gpu_state"] for r in
+                                    runs + ([quality] if quality else [])]),
         runs=runs + ([quality] if quality else []))
     write_report(args.report, report)
+    if args.backend == "metal":
+        note_gpu_state("seeml", report["gpu_state"])
 
     def loss(v):
         # The runner writes a non-finite loss as JSON null: the row carries
