@@ -376,7 +376,9 @@ Caveats that travel with every row:
   device runs a relaxed plan only with a numerics certificate, and
   SmolLM-135M's relaxed plan was **refused** a default (20-step)
   certificate on this corpus on 2026-12-09 (relaxed-GEMM error 8.15e-3
-  against the 2⁻⁷ ceiling); it was granted at 2 steps.
+  against the 2⁻⁷ ceiling); it was granted at 2 steps. A 2026-12-11
+  rerun reproduced 8.147e-3 exactly: one instance in 8,380, at step 6,
+  with no growth over the run (`docs/roadmap.md`).
 - **Equal adapter work.** PyTorch trains the checkpoints' grouped-query
   attention natively, while SeeML repeats the key and value heads to full
   multi-head, so by default PyTorch does slightly less work. The second

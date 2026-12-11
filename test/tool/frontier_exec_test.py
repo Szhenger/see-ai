@@ -1460,6 +1460,60 @@ class DifferentialSuite(unittest.TestCase):
                 step = probed("step") if plan.step_instr_count else 0
                 self.assertEqual(screen["flops_optimizer"], step)
 
+    def test_the_probe_prices_the_stream_the_engine_runs(self):
+        # --time runs each execution as one range (BeginRange / EndRange),
+        # as the engine does, so on Metal an adapter's low-rank product
+        # fuses into its base GEMM (F7 #138 step 4) and the line counts the
+        # fused pairs. The fusion is bit-neutral: the loss and every byte a
+        # later instruction reads match the unfused stream's.
+        # The fold takes a base GEMM with every dimension above 16: the
+        # decoder at a batch of 48 rows (dec_f32's 12 fuses nothing).
+        work = os.path.join(self.dir, "probe_fused")
+        os.makedirs(work, exist_ok=True)
+        done = subprocess.run(
+            [COMPILER, "--source", os.path.join(self.dir, "decoder.smf"),
+             "--out", os.path.join(work, "pkg"), "--data-batch", "48",
+             "--no-embed", "--lora-rank", "4"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        plan = os.path.join(work, "pkg", "update_plan.seeu")
+        arena = os.path.join(work, "arena.in")
+        loaded = fx.Plan.load(plan)
+        with open(arena, "wb") as f:
+            f.write(loaded.initial_arena())
+
+        def timed(backend, unfused):
+            out = os.path.join(work, f"{backend}{'_unfused' if unfused else ''}")
+            env = dict(os.environ)
+            if unfused:
+                env["SEEML_METAL_UNFUSED_LOWRANK"] = "1"
+            done = subprocess.run(
+                [PROBE, "--plan", plan, "--section", "train", "--arena-in",
+                 arena, "--arena-out", out, "--backend", backend, "--time",
+                 "1"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=env)
+            return done, out
+        done, _ = timed("cpu", False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["fused_dispatches"], 0)
+        done, fused_out = timed("metal", False)
+        if done.returncode != 0:
+            self.skipTest("this host has no Metal device: " + done.stderr)
+        fused = json.loads(done.stdout)["fused_dispatches"]
+        self.assertGreater(fused, 0)
+        done, unfused_out = timed("metal", True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["fused_dispatches"], 0)
+        with open(fused_out, "rb") as f:
+            a = f.read()
+        with open(unfused_out, "rb") as f:
+            b = f.read()
+        slot = slice(loaded.loss_ref, loaded.loss_ref + 4)
+        self.assertEqual(a[slot], b[slot])
+        # Here every byte: the fold's dropped store is one a later
+        # instruction overwrites on this plan (2026-12-11, an M5).
+        self.assertEqual(a, b)
+
     def test_the_probe_is_strict_about_arguments_and_paths(self):
         plan, _, _ = self.plans["mlp_mse_sgd"]
         work = os.path.join(self.dir, "probe")

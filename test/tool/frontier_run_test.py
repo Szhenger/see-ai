@@ -477,7 +477,9 @@ runtime='"runtime": {"measured_step_ms": '$clock'},'
 [ -e "$(dirname "$0")/no_clock" ] && runtime=
 loss='[2.0, 1.0]'
 [ -e "$(dirname "$0")/null_loss" ] && loss='[null, null]'
-echo "{$runtime \"validation_loss\": $loss}" > "$report"
+life=
+[ -e "$(dirname "$0")/lifecycle" ] && life='"lifecycle": {"wall_s": 0.5},'
+echo "{$runtime $life \"validation_loss\": $loss}" > "$report"
 """
 
 
@@ -510,7 +512,11 @@ class SeemlRowTest(unittest.TestCase):
         self.addCleanup(os.environ.pop, "SEEML_THREADS", None)
         self.wall = lambda steps: 1.0 + 0.2 * steps  # a 200 ms slope
 
+        self.first_launch = 0.05  # the untimed --help launch's wall time
+
         def timed(cmd, env=None):
+            if "--help" in cmd:
+                return 0, "usage", self.first_launch, 0
             done = subprocess.run(cmd, env=dict(os.environ, **(env or {})),
                                   capture_output=True, text=True)
             steps = int(cmd[cmd.index("--steps") + 1])
@@ -544,6 +550,37 @@ class SeemlRowTest(unittest.TestCase):
             self.assertIn("available", r["gpu_state"])
         self.assertEqual(row["gpu_state"]["runs"], 3)
         self.assertIn("available", row["gpu_state"])
+
+    def test_a_slow_launch_is_taken_untimed_first_and_named_when_timed(self):
+        # The first launch of a new executable (macOS scans it) is taken
+        # before the timed runs and recorded; a timed run whose process
+        # wall time exceeds the runner's own wall_s by over a second is a
+        # warning, and each run carries its overhead.
+        row, said, _ = self.row()
+        self.assertEqual(row["first_launch_s"], 0.05)
+        self.assertNotIn("first launch", said)
+        self.assertTrue(all(r["launch_s"] is None for r in row["runs"]))
+        self.first_launch = 6.7
+        open(os.path.join(self.pkg, "lifecycle"), "w").close()
+        row, said, _ = self.row()
+        self.assertEqual(row["first_launch_s"], 6.7)
+        self.assertIn("first launch took 6.7 s", said)
+        # wall 1.0 + 0.2 steps against a lifecycle wall_s of 0.5: lo (2
+        # steps) 0.9 s, hi (6) 1.7 s, quality (9) 2.3 s.
+        self.assertEqual([round(r["launch_s"], 6) for r in row["runs"]],
+                         [0.9, 1.7, 2.3])
+        self.assertIn("the 6-step run spent 1.7 s", said)
+        self.assertIn("the 9-step run spent 2.3 s", said)
+        self.assertNotIn("the 2-step run", said)
+
+    def test_launch_overhead_is_wall_less_the_runners_own(self):
+        self.assertAlmostEqual(
+            fr.launch_overhead_s(19.0, {"lifecycle": {"wall_s": 12.55}}),
+            6.45)
+        self.assertIsNone(fr.launch_overhead_s(19.0, {}))
+        self.assertIsNone(fr.launch_overhead_s(19.0, None))
+        self.assertIsNone(
+            fr.launch_overhead_s(19.0, {"lifecycle": {"wall_s": None}}))
 
     def test_an_explicit_threads_wins_and_the_environment_is_the_default(self):
         os.environ["SEEML_THREADS"] = "3"

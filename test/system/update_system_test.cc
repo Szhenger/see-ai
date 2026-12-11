@@ -271,7 +271,7 @@ TEST(UpdateSystem, Bf16BaseGradientsMatchFiniteDifferences) {
 TEST(UpdateSystem, Bf16BaseTrainsWithinADriftBudgetOfF32) {
   // Storage precision only: the same update on f32 and bf16 rodata must
   // track each other — the drift budget the roadmap asks for. bf16 rounds
-  // every frozen weight to 8 mantissa bits (2^-9 relative), so the loss
+  // every frozen weight to 8 significant bits (2^-8 relative), so the loss
   // trajectories agree to well under a percent on this MLP.
   const int64_t in_dim = 16, hidden = 32, out_dim = 4, batch = 16;
   SmfModel model = MakeMlp(in_dim, hidden, out_dim, 61);

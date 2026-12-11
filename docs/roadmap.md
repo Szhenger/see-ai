@@ -87,9 +87,19 @@ shares are reliable. The current ratios against PyTorch and MLX are in
   CPU to about parity, but only for a certified plan, and SmolLM-135M's
   relaxed plan was refused at the default 20 certification steps on the
   docs corpus: its relaxed-GEMM error (8.15e-3) crossed a tolerance (2⁻⁷)
-  that is also its ceiling, while 2 steps pass. Measure how that error
-  grows with steps and corpus, then decide whether the tolerance, its error
-  measure or the set of relaxed products must change — a design decision
+  that is also its ceiling, while 2 steps pass. Measured on 2026-12-11
+  with every instance logged, the error does not grow with steps: every
+  other step's maximum lies in 4.4–6.8e-3, and one instance in 8,380 (an
+  input-gradient product at step 6, 8.147e-3) decided the refusal. On that one seed
+  and corpus the verdict behaves like a draw from a heavy tail, so more
+  steps can only lower the odds of a grant; seed and corpus dependence are
+  untested.
+  Two more facts bear on it. The tolerance's documented basis was off by
+  two: bf16's unit roundoff is 2⁻⁸, not 2⁻⁹, so 2⁻⁷ is two roundings, not
+  four. And the CPU route that needs the certificate rounds nothing — the
+  certifier prices the Metal kernels' bf16 rounding for every backend.
+  Decide whether the tolerance, its error measure (a maximum over every
+  instance) or a backend-scoped contract must change — a design decision
   before any speed work. Use an f32 or int8 base: a bf16 base stays on the
   portable kernels.
 - **Exact CPU: matrix-unit kernels, or say so.** Ninety percent of the

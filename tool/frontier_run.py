@@ -981,6 +981,22 @@ def _timed(cmd, env=None):
     return done.returncode, out, float(real.group(1)) if real else wall, rss
 
 
+# A launch overhead past this is a note (first launch) or a warning (a
+# timed run): a warm launch of a package binary is about 0.4 s on an M5.
+LAUNCH_NOTE_S = 1.0
+
+
+def launch_overhead_s(wall_s, report):
+    """The seconds a run spent outside the runner's own wall clock: the
+    process wall time less the report's lifecycle wall_s, which starts at
+    main(). None when the report carries no lifecycle."""
+    life = (report or {}).get("lifecycle") or {}
+    inside = life.get("wall_s")
+    if not isinstance(inside, (int, float)):
+        return None
+    return wall_s - inside
+
+
 def plan_compiled_its_split(package):
     """Whether the package's plan names its own validation split (v22
     kDataFlagSplit): the emitted runner then recomputes it and refuses a
@@ -1055,7 +1071,23 @@ def cmd_seeml(args):
         return {"steps": steps, "exit": rc, "wall_s": wall, "peak_rss_bytes": rss,
                 "report": report, "committed_sha256": sha, "energy": energy,
                 "gpu_state": gpu_state,
-                "device": device.group(1) if device else None}
+                "device": device.group(1) if device else None,
+                "launch_s": launch_overhead_s(wall, report)}
+
+    # The first launch of a freshly built executable is not the runner's:
+    # macOS scans a new executable before it starts (XProtect), and a
+    # package that embeds its plan is the plan's size — 6.7 s for the
+    # 748 MB SmolLM-135M binary on an M5 (2026-12-11), all before main(),
+    # so outside every lifecycle clock. Unremoved it landed in the first lo
+    # run, which put the 2026-12-09 and 2026-12-10 block-1 slopes at 5 and
+    # 157 ms against a 222–229 ms step. One untimed launch takes it first.
+    first_launch_s = _timed([binary, "--help"], env)[2]
+    if first_launch_s > LAUNCH_NOTE_S:
+        print(f"frontier_run: NOTE the binary's first launch took "
+              f"{first_launch_s:.1f} s before any timed run (a new "
+              "executable is scanned on its first launch; a package that "
+              "embeds its plan is large — pack_update.py --no-embed keeps "
+              "the plan beside it)")
 
     slopes, runs = [], []
     for _ in range(args.repeats):
@@ -1068,6 +1100,14 @@ def cmd_seeml(args):
         slope_s = (quality["wall_s"] - hi_wall) / (quality["steps"] - args.hi)
     else:
         slope_s = statistics.median(slopes)
+    slow = [r for r in runs + ([quality] if quality else [])
+            if r["launch_s"] is not None and r["launch_s"] > LAUNCH_NOTE_S]
+    if slow:
+        print("frontier_run: WARNING " + ", ".join(
+            f"the {r['steps']}-step run spent {r['launch_s']:.1f} s"
+            for r in slow) + " outside the runner's own wall clock (process "
+            "launch): its whole-process wall time, so the slope and the "
+            "energy per step, carry it; the step clock does not")
     clocks = runner_step_ms(runs + ([quality] if quality else []))
     if clocks:
         # Rule 6: the runner's clock is the step; the slope cross-checks it.
@@ -1141,6 +1181,7 @@ def cmd_seeml(args):
         committed_sha256=quality["committed_sha256"] if quality else None,
         suspect=suspect,
         wall_quality_s=quality["wall_s"] if quality else None,
+        first_launch_s=first_launch_s,
         peak_rss_bytes=max(r["peak_rss_bytes"] for r in runs + ([quality] if quality else [])),
         energy=energy,
         # The runs' GPU clocks merged (median); each run keeps its own.
