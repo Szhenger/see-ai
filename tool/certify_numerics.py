@@ -194,9 +194,13 @@ RELAXED_GEMM_SITE = fx.RELAXED_SITE
 # bfloat16, round to nearest: 8 significant bits, so half an ulp is 2^-8
 # of the value at most (1 + 2^-8 + tiny rounds to 1 + 2^-7). It was 2^-9
 # until 2026-12-11, which left the any-order bound of a relaxed GEMM at
-# half its true size: on SmolLM-135M 78 of 8,380 instances measured above
-# their own "bound". The constant prices the bound and is recorded in the
-# contract; no verdict reads either, so no verdict moves.
+# half its true size: on SmolLM-135M 78 of 8,380 instances — all plain
+# products, no addend, bias or activation — measured above their own
+# "bound". The bound covers the bare product A@B only: an epilogue
+# (addend, bias, activation, alpha) is measured in the observed error but
+# not priced in the bound, so a cancelling addend can still exceed it. The
+# constant prices the bound and is recorded in the contract; no verdict
+# reads either, so no verdict moves.
 BF16_UNIT_ROUNDOFF = 2.0 ** -8
 
 # The opcodes whose C++ kernels reduce in float64 today — the only places a
@@ -286,10 +290,16 @@ def flagged_sites(plan):
                    for i in plan.sections[name] if is_flagged(i)})
 
 
+def exceeds(b, a):
+    """Whether error `b` is worse than `a`: a NaN is worse than any number,
+    and nothing is worse than a NaN already seen."""
+    return not (math.isnan(a) or b <= a)
+
+
 def worse(a, b):
     """The worse of two errors, a NaN worse than any number (`max` drops
     one: max(0.0, nan) is 0.0)."""
-    return a if math.isnan(a) or b <= a else b
+    return b if exceeds(b, a) else a
 
 
 def gamma(n):
@@ -564,16 +574,25 @@ class LockstepExecutor(fx.Executor):
         # attention site shares its name with the eval program's exact
         # instructions, so `sites` alone cannot say a flagged one ran.
         self.flagged_measured = set()
-        # Where each site's worst error was seen — the optimizer step
-        # (fx.Executor.step, 0 before the first), section, opcode and
-        # extents — for the report line, not the certificate: a refusal
-        # then names the one instance that decided it.
+        # Where each site's worst error was seen (`instance`) — for the
+        # report line, not the certificate: a refusal then names the
+        # instruction that decided it.
         self.worst_at = {}
+
+    def instance(self, section, index, ins):
+        """(optimizer step — fx.Executor.step, 0 before the first —,
+        program, instruction index in it, opcode, [M, N, K] or None): the
+        extents of a relaxed GEMM, whose out words are M, N and K; every
+        other site's out words are packed geometry, memory references or
+        threshold bits, so none are given."""
+        dims = (tuple(ins.out) if site_name(ins) == RELAXED_GEMM_SITE
+                else None)
+        return (self.step, section, index, fx.OPCODES[ins.opcode], dims)
 
     def execute(self, section, scalars=None, on_instruction=None):
         np = self.x.np
         scalars = scalars or self.step_scalars()
-        for ins in self.plan.sections[section]:
+        for index, ins in enumerate(self.plan.sections[section]):
             if not is_site(ins):
                 self.dispatch(section, ins, self.x, scalars)
                 continue
@@ -584,13 +603,18 @@ class LockstepExecutor(fx.Executor):
             self.mem.recorder = lambda off, values: exact.append((off, values))
             self.dispatch(section, ins, self.x, scalars)
             self.mem.recorder = None
-            stat = self.sites.setdefault(site_name(ins), {
+            name = site_name(ins)
+            stat = self.sites.setdefault(name, {
                 "instances": 0, "observed_rel": 0.0, "bound_rel": 0.0,
                 "by_opcode": {}})
             stat["instances"] += 1
+            # The first instance stands until one is worse, so a site whose
+            # error is zero everywhere (or whose outputs are all zero) still
+            # names where it was measured.
+            self.worst_at.setdefault(name, self.instance(section, index, ins))
             stat["bound_rel"] = max(stat["bound_rel"], self.lane.bound_rel)
             if is_flagged(ins):
-                self.flagged_measured.add(site_name(ins))
+                self.flagged_measured.add(name)
             # A site spans opcodes (the relaxed GEMM site covers every
             # kGemm* form): the certificate carries the worst relative
             # error per opcode as well as per site.
@@ -610,14 +634,9 @@ class LockstepExecutor(fx.Executor):
                         continue  # an all-zero output has no scale
                 else:
                     worst /= scale
-                was = stat["observed_rel"]
-                stat["observed_rel"] = worse(was, worst)
-                # The first instance stands until one is worse (an error
-                # of zero everywhere still names where it was measured).
-                if (stat["observed_rel"] is not was
-                        or site_name(ins) not in self.worst_at):
-                    self.worst_at[site_name(ins)] = (
-                        self.step, section, opcode, tuple(ins.out))
+                if exceeds(worst, stat["observed_rel"]):
+                    self.worst_at[name] = self.instance(section, index, ins)
+                stat["observed_rel"] = worse(stat["observed_rel"], worst)
                 by_opcode[opcode] = worse(by_opcode[opcode], worst)
 
 
@@ -631,14 +650,16 @@ def self_digest(cert):
 
 
 def where_worst(at):
-    """'  (worst: train program at step 6, gemm.nt.bf16 512x576x576)' for
-    a site's worst instance as LockstepExecutor.worst_at records it; '' for
-    none."""
+    """'  (worst: train program instruction 41 at step 6, gemm.nt.bf16
+    512x576x576)' for a site's worst instance as LockstepExecutor.worst_at
+    records it (`instance`); '' for none."""
     if not at:
         return ""
-    step, section, opcode, out = at
-    when = f"{section} program" + (f" at step {step}" if step else "")
-    return f"  (worst: {when}, {opcode} {'x'.join(map(str, out))})"
+    step, section, index, opcode, dims = at
+    when = (f"{section} program instruction {index}" +
+            (f" at step {step}" if step else ""))
+    extents = f" {'x'.join(map(str, dims))}" if dims else ""
+    return f"  (worst: {when}, {opcode}{extents})"
 
 
 def resolve_plan(path):

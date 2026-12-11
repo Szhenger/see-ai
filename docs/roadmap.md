@@ -88,9 +88,9 @@ shares are reliable. The current ratios against PyTorch and MLX are in
   relaxed plan was refused at the default 20 certification steps on the
   docs corpus: its relaxed-GEMM error (8.15e-3) crossed a tolerance (2⁻⁷)
   that is also its ceiling, while 2 steps pass. Measured on 2026-12-11
-  with every instance logged, the error does not grow with steps: the
-  per-step maximum is flat (4.4–6.8e-3), and one instance in 8,380 (an
-  input-gradient product at step 6) decided the refusal. On that one seed
+  with every instance logged, the error does not grow with steps: every
+  other step's maximum lies in 4.4–6.8e-3, and one instance in 8,380 (an
+  input-gradient product at step 6, 8.147e-3) decided the refusal. On that one seed
   and corpus the verdict behaves like a draw from a heavy tail, so more
   steps can only lower the odds of a grant; seed and corpus dependence are
   untested.
