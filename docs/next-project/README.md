@@ -12,7 +12,7 @@ materializes them as GitHub Issues and a GitHub Project board. The nine
 `f*.md` bodies — six added on 2026-09-18 (F1–F6, from the Frontier
 Outlook) and three on 2026-09-24 (F7–F9, from the systems review of the
 2026-09-22 frontier data, which also folded its findings into F2–F5) —
-are the **SeeML v1.0.0.A** milestone (created as SeeAI v1.0.0.A),
+are the **SeeML v1.0.0.A** milestone (formerly SeeAI v1.0.0.A),
 reconciled by the same script. The **SeeML v1.0.0.B** milestone — the
 no-leaky-abstractions restructure (`s*.md`) and the 2026-09-24 code review's
 root causes (`cr*.md`) — is designed in one place, [`seeai.md`](seeai.md);
@@ -170,13 +170,13 @@ What the file owns, and what it does not:
   prose; an acceptance line the measurement shows unreachable is kept,
   marked superseded, and the line that replaces it follows it.
 
-Then it creates or reuses the **“SeeAI Two-Plane Overhaul”** GitHub (the board keeps its original name)
-Project with `Plane` / `Origin` / `Priority` fields — their option sets
-are the union of what the bodies and the roadmap rows name; an option an
-existing field lacks is appended through the GraphQL field mutation
-(the Projects CLI has no command for it), and because that mutation
-replaces the whole option list, the script first reads the existing
-options back and refuses to write unless the read carries every option
-the field lists, each with its id — and adds both the new issues
-and the existing #59–#67/#69–#71 to the board, writing a field only when
-its value differs.
+Then it creates or reuses the **“SeeAI Two-Plane Overhaul”** GitHub
+Project (the board keeps its SeeAI title) with `Plane` / `Origin` /
+`Priority` fields — their option sets are the union of what the bodies
+and the roadmap rows name; an option an existing field lacks is appended
+through the GraphQL field mutation (the Projects CLI has no command for
+it), and because that mutation replaces the whole option list, the
+script first reads the existing options back and refuses to write unless
+the read carries every option the field lists, each with its id — and
+adds both the new issues and the existing #59–#67/#69–#71 to the board,
+writing a field only when its value differs.

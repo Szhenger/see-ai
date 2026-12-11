@@ -54,7 +54,7 @@ esac
 
 REPO="Szhenger/see-ml"  # the board item URLs carry this slug
 OWNER="Szhenger"
-PROJECT_TITLE="SeeAI Two-Plane Overhaul"  # the board keeps its original title; matched exactly
+PROJECT_TITLE="SeeAI Two-Plane Overhaul"  # the board keeps its SeeAI title; matched exactly
 ISSUE_DIR="$(cd "$(dirname "$0")/../docs/next-project/issues" && pwd)"
 
 # Existing roadmap issues to pull onto the board: number|Plane|Origin|Priority
